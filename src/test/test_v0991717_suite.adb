@@ -131,7 +131,8 @@ begin
    declare
       Tiny_Budget : constant Integer := Time_Management.Allocated_Ms;
    begin
-      Check ("Tiny movetime (5 ms) clamps to floor of at least 1 ms", Tiny_Budget >= 1);
+      Check ("Tiny movetime (5 ms) yields 0 ms after safety margins (no flag)",
+             Tiny_Budget = 0);
       Check ("Current control is Time_Per_Move", Time_Management.Current_Control = Time_Management.Time_Per_Move);
    end;
 

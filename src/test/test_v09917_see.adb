@@ -90,17 +90,17 @@ begin
 
    ----------------------------------------------------------------------------
    -- 2. Pinned defender does NOT count (Defect B-C2 repair)
-   --    White Queen on d2, White Bishop on c4.
-   --    Black King on f7, Black Rook on e6 (pinned along c4-e6-f7 diagonal).
-   --    Black Pawn on d5.
-   --    Rook on e6 geometrically attacks d5, but is pinned to the King on f7.
-   --    Capturing d5 with Queen is a clean +100 win.
+   --    White King on g1, White Rook on e1, White Queen on d2.
+   --    Black King on e8, Black Rook on e6 (pinned along e1-e6-e8 file).
+   --    Black Pawn on d6.
+   --    Rook on e6 orthogonally attacks d6, but is pinned to the King on e8.
+   --    Capturing d6 with Queen is a clean +100 win.
    ----------------------------------------------------------------------------
    Put_Line ("[2/7] Testing pinned defender rejection (Defect B-C2)...");
    Search_Integration.Reset_Game;
-   Search_Integration.Parse_FEN ("8/5k2/4r3/3p4/2B5/8/3Q4/4K3 w - - 0 1", Dummy_White);
-   -- White Qd2 (Rank 2, File 4) takes d5 (Rank 5, File 4)
-   Val := Search_Integration.See_Gain (True, Move_Validation.Square_Of (2, 4), Move_Validation.Square_Of (5, 4));
+   Search_Integration.Parse_FEN ("4k3/8/3pr3/8/8/8/3Q4/4R1K1 w - - 0 1", Dummy_White);
+   -- White Qd2 (Rank 2, File 4) takes d6 (Rank 6, File 4)
+   Val := Search_Integration.See_Gain (True, Move_Validation.Square_Of (2, 4), Move_Validation.Square_Of (6, 4));
    Check ("Pinned defender cannot recapture: pawn capture returns +100", Val = 100);
 
    ----------------------------------------------------------------------------

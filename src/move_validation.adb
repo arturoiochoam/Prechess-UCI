@@ -94,13 +94,184 @@ package body Move_Validation is
       return Occupied;
    end Occupied_Bitmask;
 
+   function Is_Valid_Piece_Code (Piece : Integer) return Boolean is
+     ((Piece in -20 .. 20
+       and then (Piece = 0 or else abs Piece = 1 or else abs Piece = 3
+                 or else abs Piece = 4 or else abs Piece = 7 or else abs Piece = 20))
+      or else abs Piece = 999);
+
+   function Is_Valid_Board_State
+     (Deep          : Boolean := False;
+      Require_Kings : Boolean := True) return Boolean
+   is
+      WK_Count  : Natural := 0;
+      BK_Count  : Natural := 0;
+      WK_Sq     : Integer := 0;
+      BK_Sq     : Integer := 0;
+      WP_Count  : Natural := 0;
+      BP_Count  : Natural := 0;
+      W_Total   : Natural := 0;
+      B_Total   : Natural := 0;
+      P         : Integer;
+      R         : Integer;
+   begin
+      if not En_Passant_Sq'Valid then
+         return False;
+      end if;
+
+      for Sq in 1 .. 64 loop
+         P := Pvalidade.Tabuleiro (Sq);
+         if not Is_Valid_Piece_Code (P) then
+            return False;
+         end if;
+         if P > 0 then
+            W_Total := W_Total + 1;
+            if P = 999 then
+               WK_Count := WK_Count + 1;
+               WK_Sq    := Sq;
+            elsif P = 1 then
+               WP_Count := WP_Count + 1;
+               if Deep then
+                  R := Rank_Of (Sq);
+                  if R = 1 or else R = 8 then
+                     return False;
+                  end if;
+               end if;
+            end if;
+         elsif P < 0 then
+            B_Total := B_Total + 1;
+            if P = -999 then
+               BK_Count := BK_Count + 1;
+               BK_Sq    := Sq;
+            elsif P = -1 then
+               BP_Count := BP_Count + 1;
+               if Deep then
+                  R := Rank_Of (Sq);
+                  if R = 1 or else R = 8 then
+                     return False;
+                  end if;
+               end if;
+            end if;
+         end if;
+      end loop;
+
+      if Require_Kings then
+         if WK_Count /= 1 or else BK_Count /= 1 then
+            return False;
+         end if;
+      elsif WK_Count > 1 or else BK_Count > 1 then
+         return False;
+      end if;
+
+      if Deep then
+         if WP_Count > 8 or else BP_Count > 8
+           or else W_Total > 16 or else B_Total > 16
+         then
+            return False;
+         end if;
+         if WK_Sq in 1 .. 64 and then BK_Sq in 1 .. 64
+           and then abs (Rank_Of (WK_Sq) - Rank_Of (BK_Sq)) <= 1
+           and then abs (File_Of (WK_Sq) - File_Of (BK_Sq)) <= 1
+         then
+            return False;
+         end if;
+         if White_Castling_K
+           and then (Pvalidade.Tabuleiro (5) /= 999 or else Pvalidade.Tabuleiro (8) /= 7)
+         then
+            return False;
+         end if;
+         if White_Castling_Q
+           and then (Pvalidade.Tabuleiro (5) /= 999 or else Pvalidade.Tabuleiro (1) /= 7)
+         then
+            return False;
+         end if;
+         if Black_Castling_K
+           and then (Pvalidade.Tabuleiro (61) /= -999 or else Pvalidade.Tabuleiro (64) /= -7)
+         then
+            return False;
+         end if;
+         if Black_Castling_Q
+           and then (Pvalidade.Tabuleiro (61) /= -999 or else Pvalidade.Tabuleiro (57) /= -7)
+         then
+            return False;
+         end if;
+         if En_Passant_Sq /= 0 then
+            declare
+               EPR : constant Integer := Rank_Of (En_Passant_Sq);
+            begin
+               if EPR = 6 then
+                  if Pvalidade.Tabuleiro (En_Passant_Sq) /= 0
+                    or else Pvalidade.Tabuleiro (En_Passant_Sq + 8) /= 0
+                    or else Pvalidade.Tabuleiro (En_Passant_Sq - 8) /= -1
+                  then
+                     return False;
+                  end if;
+               elsif EPR = 3 then
+                  if Pvalidade.Tabuleiro (En_Passant_Sq) /= 0
+                    or else Pvalidade.Tabuleiro (En_Passant_Sq - 8) /= 0
+                    or else Pvalidade.Tabuleiro (En_Passant_Sq + 8) /= 1
+                  then
+                     return False;
+                  end if;
+               else
+                  return False;
+               end if;
+            end;
+         end if;
+      end if;
+
+      return True;
+   end Is_Valid_Board_State;
+
+   procedure Sync_Castling_Rights_To_Board is
+   begin
+      if Pvalidade.Tabuleiro (5) /= 999 then
+         White_Castling_K := False;
+         White_Castling_Q := False;
+      else
+         if Pvalidade.Tabuleiro (8) /= 7 then
+            White_Castling_K := False;
+         end if;
+         if Pvalidade.Tabuleiro (1) /= 7 then
+            White_Castling_Q := False;
+         end if;
+      end if;
+      if Pvalidade.Tabuleiro (61) /= -999 then
+         Black_Castling_K := False;
+         Black_Castling_Q := False;
+      else
+         if Pvalidade.Tabuleiro (64) /= -7 then
+            Black_Castling_K := False;
+         end if;
+         if Pvalidade.Tabuleiro (57) /= -7 then
+            Black_Castling_Q := False;
+         end if;
+      end if;
+   end Sync_Castling_Rights_To_Board;
+
    function Is_Ray_Clear (From_Sq, To_Sq : Integer) return Boolean is
       Intervening : constant Unsigned_64 := Ray_Between (From_Sq, To_Sq);
+      R1, F1, R2, F2, Step_R, Step_F, Cr, Cf : Integer;
    begin
       if Intervening = 0 then
          return True;
       end if;
-      return (Intervening and Occupied_Bitmask) = 0;
+      R1 := Rank_Of (From_Sq);
+      F1 := File_Of (From_Sq);
+      R2 := Rank_Of (To_Sq);
+      F2 := File_Of (To_Sq);
+      Step_R := (if R2 > R1 then 1 elsif R2 < R1 then -1 else 0);
+      Step_F := (if F2 > F1 then 1 elsif F2 < F1 then -1 else 0);
+      Cr := R1 + Step_R;
+      Cf := F1 + Step_F;
+      while Cr /= R2 or else Cf /= F2 loop
+         if Pvalidade.Tabuleiro (Square_Of (Cr, Cf)) /= 0 then
+            return False;
+         end if;
+         Cr := Cr + Step_R;
+         Cf := Cf + Step_F;
+      end loop;
+      return True;
    end Is_Ray_Clear;
 
    procedure Init_Ray_Tables is
@@ -389,7 +560,8 @@ package body Move_Validation is
       if Moved_Piece = 999 or else From_Sq = Square_Of (1, 5) then
          White_Castling_K := False;
          White_Castling_Q := False;
-      elsif Moved_Piece = -999 or else From_Sq = Square_Of (8, 5) then
+      end if;
+      if Moved_Piece = -999 or else From_Sq = Square_Of (8, 5) then
          Black_Castling_K := False;
          Black_Castling_Q := False;
       end if;

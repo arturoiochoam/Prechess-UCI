@@ -10,7 +10,7 @@
 
 with Pvalidade;        use Pvalidade;
 with Move_Validation;
-with Ada.Text_IO;
+with UCI_Output;
 with Ada.Strings;      use Ada.Strings;
 with Ada.Strings.Fixed;
 
@@ -53,83 +53,167 @@ package body Move_Gen is
        and then ((White and then Piece > 0)
                   or else (not White and then Piece < 0)));
 
+   type Delta_Pair is record DR, DF : Integer; end record;
+   type Delta_List is array (Positive range <>) of Delta_Pair;
+   Knight_D : constant Delta_List :=
+     [(1, 2), (2, 1), (2, -1), (1, -2), (-1, -2), (-2, -1), (-2, 1), (-1, 2)];
+   King_D   : constant Delta_List :=
+     [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)];
+   Diag_D   : constant Delta_List := [(1, 1), (1, -1), (-1, 1), (-1, -1)];
+   Ortho_D  : constant Delta_List := [(1, 0), (-1, 0), (0, 1), (0, -1)];
+
+   function Squares_Aligned (A, B : Integer) return Boolean
+     with Inline;
+
+   function Squares_Aligned (A, B : Integer) return Boolean is
+      use Move_Validation;
+      DR : constant Integer := Rank_Of (A) - Rank_Of (B);
+      DF : constant Integer := File_Of (A) - File_Of (B);
+   begin
+      return DR = 0 or else DF = 0 or else abs DR = abs DF;
+   end Squares_Aligned;
+
    ----------------------------------------------------------------------------
-   --  PSEUDO-LEGAL MOVE GENERATION
+   --  PSEUDO-LEGAL MOVE GENERATION (DIRECT GEOMETRIC OFFSETS)
    ----------------------------------------------------------------------------
-   --  Scans the mailbox board to generate all pseudo-legal moves for `White`.
-   --  Augments standard moves with Castling, En-Passant, and Promotions.
+   --  Scans the mailbox board and emits all pseudo-legal moves via direct
+   --  geometric offsets and ray walks (replacing the 64x64 Validade probe).
    ----------------------------------------------------------------------------
    procedure Gen_Pseudo (White : Boolean; L : in out Move_List) is
       use Move_Validation;
-      Piece  : Integer;
+      Sign   : constant Integer := (if White then 1 else -1);
+      Last   : constant Integer := (if White then 8 else 1);
+      Start  : constant Integer := (if White then 2 else 7);
+      EP     : constant Integer := En_Passant_Sq;
       K_From : constant Integer := (if White then 5 else 61);
+      Piece  : Integer;
+      R, F   : Integer;
+
+      procedure Add_Pawn (A, B : Integer; Is_Promo : Boolean) is
+      begin
+         if Is_Promo then
+            Append (L, A, B, 20);
+            Append (L, A, B, 7);
+            Append (L, A, B, 4);
+            Append (L, A, B, 3);
+         else
+            Append (L, A, B, 0);
+         end if;
+      end Add_Pawn;
+
+      procedure Gen_Steps (Sq, SR, SF : Integer; D : Delta_List) is
+         R2, F2, T, TP : Integer;
+      begin
+         for I in D'Range loop
+            R2 := SR + D (I).DR;
+            F2 := SF + D (I).DF;
+            if R2 in 1 .. 8 and then F2 in 1 .. 8 then
+               T  := (R2 - 1) * 8 + F2;
+               TP := Tabuleiro (T);
+               if TP = 0 or else not Own (TP, White) then
+                  Append (L, Sq, T, 0);
+               end if;
+            end if;
+         end loop;
+      end Gen_Steps;
+
+      procedure Gen_Slides (Sq, SR, SF : Integer; D : Delta_List) is
+         R2, F2, T, TP : Integer;
+      begin
+         for I in D'Range loop
+            R2 := SR + D (I).DR;
+            F2 := SF + D (I).DF;
+            while R2 in 1 .. 8 and then F2 in 1 .. 8 loop
+               T  := (R2 - 1) * 8 + F2;
+               TP := Tabuleiro (T);
+               if TP = 0 then
+                  Append (L, Sq, T, 0);
+               else
+                  if not Own (TP, White) then
+                     Append (L, Sq, T, 0);
+                  end if;
+                  exit;
+               end if;
+               R2 := R2 + D (I).DR;
+               F2 := F2 + D (I).DF;
+            end loop;
+         end loop;
+      end Gen_Slides;
+
+      Piece_Start : Natural;
+      K_Sort      : Move_Rec;
+      J_Sort      : Natural;
    begin
-      --  1. Standard sliding, stepping, and leaping moves
+      L.N := 0;
       for A in 1 .. 64 loop
          Piece := Tabuleiro (A);
          if Own (Piece, White) then
-            for B in 1 .. 64 loop
-               if Validade (A, B) then
-                  if abs Piece = 1
-                    and then (Rank_Of (B) = 1 or else Rank_Of (B) = 8)
-                  then
-                     -- Generate 4 promotion piece types
-                     Append (L, A, B, 20); -- Queen
-                     Append (L, A, B, 7);  -- Rook
-                     Append (L, A, B, 4);  -- Knight
-                     Append (L, A, B, 3);  -- Bishop
-                  else
-                     Append (L, A, B, 0);
+            Piece_Start := L.N;
+            R := Rank_Of (A);
+            F := File_Of (A);
+            case abs Piece is
+               when 1 =>
+                  if R + Sign in 1 .. 8 then
+                     declare
+                        T : Integer := A + 8 * Sign;
+                     begin
+                        if Tabuleiro (T) = 0 then
+                           Add_Pawn (A, T, R + Sign = Last);
+                           if R = Start and then Tabuleiro (T + 8 * Sign) = 0 then
+                              Append (L, A, T + 8 * Sign, 0);
+                           end if;
+                        end if;
+                        for DF in -1 .. 1 loop
+                           if DF /= 0 and then F + DF in 1 .. 8 then
+                              T := A + 8 * Sign + DF;
+                              if Tabuleiro (T) /= 0 and then not Own (Tabuleiro (T), White) then
+                                 Add_Pawn (A, T, R + Sign = Last);
+                              elsif EP /= 0 and then T = EP
+                                and then Tabuleiro (T) = 0
+                                and then R = (if White then 5 else 4)
+                                and then Tabuleiro (T - 8 * Sign) = -Sign
+                              then
+                                 Append (L, A, T, 0);
+                              end if;
+                           end if;
+                        end loop;
+                     end;
                   end if;
-               end if;
+               when 4 =>
+                  Gen_Steps (A, R, F, Knight_D);
+               when 3 =>
+                  Gen_Slides (A, R, F, Diag_D);
+               when 7 =>
+                  Gen_Slides (A, R, F, Ortho_D);
+               when 20 =>
+                  Gen_Slides (A, R, F, Diag_D);
+                  Gen_Slides (A, R, F, Ortho_D);
+               when 999 =>
+                  Gen_Steps (A, R, F, King_D);
+                  if A = K_From then
+                     if Is_Castle_Legal (White, Kingside => True) then
+                        Append (L, K_From, (if White then 7 else 63), 0);
+                     end if;
+                     if Is_Castle_Legal (White, Kingside => False) then
+                        Append (L, K_From, (if White then 3 else 59), 0);
+                     end if;
+                  end if;
+               when others =>
+                  null;
+            end case;
+            --  Restore canonical ascending To-square order per origin piece so
+            --  root tie-breaking in Generate_Legal_Moves matches 1..64 scan.
+            for I in Piece_Start + 2 .. L.N loop
+               K_Sort := L.V (I);
+               J_Sort := I - 1;
+               while J_Sort >= Piece_Start + 1 and then L.V (J_Sort).To > K_Sort.To loop
+                  L.V (J_Sort + 1) := L.V (J_Sort);
+                  J_Sort := J_Sort - 1;
+               end loop;
+               L.V (J_Sort + 1) := K_Sort;
             end loop;
          end if;
       end loop;
-
-      --  2. FIDE Castling (Kingside and Queenside)
-      if Is_Castle_Legal (White, Kingside => True) then
-         Append (L, K_From, (if White then 7 else 63), 0);
-      end if;
-      if Is_Castle_Legal (White, Kingside => False) then
-         Append (L, K_From, (if White then 3 else 59), 0);
-      end if;
-
-      --  3. En-Passant Pawn Captures
-      declare
-         EP  : constant Integer := En_Passant_Sq;
-         EPr : Integer := 0;
-         EPf : Integer := 0;
-
-         procedure Try_EP (Cand : Integer) is
-            Rq : constant Integer := (if White then EPr - 1 else EPr + 1);
-         begin
-            if Cand in 1 .. 64
-              and then Rank_Of (Cand) = Rq
-              and then abs (File_Of (Cand) - EPf) = 1
-              and then Tabuleiro (Cand) = (if White then 1 else -1)
-            then
-               Append (L, Cand, EP, 0);
-            end if;
-         end Try_EP;
-      begin
-         if EP /= 0 then
-            EPr := Rank_Of (EP);
-            EPf := File_Of (EP);
-            if EPr = (if White then 6 else 3)
-              and then Tabuleiro (EP) = 0
-              and then Tabuleiro ((if White then EP - 8 else EP + 8)) =
-                         (if White then -1 else 1)
-            then
-               if White then
-                  Try_EP (EP - 9);
-                  Try_EP (EP - 7);
-               else
-                  Try_EP (EP + 9);
-                  Try_EP (EP + 7);
-               end if;
-            end if;
-         end if;
-      end;
    end Gen_Pseudo;
 
    ----------------------------------------------------------------------------
@@ -214,7 +298,11 @@ package body Move_Gen is
 
    procedure Make_Move (F, T, Promo : Integer; White : Boolean) is
    begin
+      pragma Assert
+        (Move_Validation.Is_Valid_Board_State (Deep => False, Require_Kings => False));
       Make (F, T, Promo, White);
+      pragma Assert
+        (Move_Validation.Is_Valid_Board_State (Deep => False, Require_Kings => False));
    end Make_Move;
 
    ----------------------------------------------------------------------------
@@ -224,18 +312,53 @@ package body Move_Gen is
      (White_To_Move : Boolean;
       List          : out Move_List)
    is
-      Pseudo : Move_List;
-      S      : Saved;
+      Pseudo   : Move_List;
+      S        : Saved;
+      King_Sq  : constant Integer := Move_Validation.Find_King (White_To_Move);
+      In_Check : constant Boolean :=
+        (King_Sq /= 0
+         and then Move_Validation.Is_Square_Attacked
+                    (King_Sq, By_White => not White_To_Move));
+      Old_EP   : constant Integer := Move_Validation.En_Passant_Sq;
+      Mover    : Integer;
+      Is_EP    : Boolean;
+      K_Check  : Integer;
+      Is_Legal : Boolean;
    begin
+      pragma Assert (Move_Validation.Is_Valid_Board_State (Deep => False));
       List.N := 0;
       Gen_Pseudo (White_To_Move, Pseudo);
       for I in 1 .. Pseudo.N loop
-         Save (S);
-         Make (Pseudo.V (I).From, Pseudo.V (I).To, Pseudo.V (I).Promo, White_To_Move);
-         if not Move_Validation.Is_In_Check (White_To_Move) then
+         Mover := Tabuleiro (Pseudo.V (I).From);
+         Is_EP := abs Mover = 1
+           and then Old_EP /= 0
+           and then Pseudo.V (I).To = Old_EP
+           and then Tabuleiro (Pseudo.V (I).To) = 0
+           and then Move_Validation.File_Of (Pseudo.V (I).From)
+                    /= Move_Validation.File_Of (Pseudo.V (I).To);
+
+         if not In_Check
+           and then King_Sq /= 0
+           and then abs Mover /= 999
+           and then not Is_EP
+           and then not Squares_Aligned (King_Sq, Pseudo.V (I).From)
+         then
             Append (List, Pseudo.V (I).From, Pseudo.V (I).To, Pseudo.V (I).Promo);
+         else
+            Save (S);
+            Make (Pseudo.V (I).From, Pseudo.V (I).To, Pseudo.V (I).Promo, White_To_Move);
+            if King_Sq = 0 then
+               Is_Legal := True;
+            else
+               K_Check := (if abs Mover = 999 then Pseudo.V (I).To else King_Sq);
+               Is_Legal := not Move_Validation.Is_Square_Attacked
+                 (K_Check, By_White => not White_To_Move);
+            end if;
+            if Is_Legal then
+               Append (List, Pseudo.V (I).From, Pseudo.V (I).To, Pseudo.V (I).Promo);
+            end if;
+            Restore (S);
          end if;
-         Restore (S);
       end loop;
    end Generate_Legal_Moves;
 
@@ -245,18 +368,53 @@ package body Move_Gen is
    function Perft (Depth : Natural; White_To_Move : Boolean)
       return Long_Long_Integer
    is
-      L     : Move_List;
-      S     : Saved;
-      Total : Long_Long_Integer := 0;
+      L        : Move_List;
+      S        : Saved;
+      Total    : Long_Long_Integer := 0;
+      King_Sq  : Integer;
+      In_Check : Boolean;
+      Old_EP   : Integer;
+      Mover    : Integer;
+      Is_EP    : Boolean;
+      K_Check  : Integer;
+      Is_Legal : Boolean;
    begin
+      pragma Assert (Move_Validation.Is_Valid_Board_State (Deep => False));
       if Depth = 0 then
          return 1;
       end if;
+      King_Sq  := Move_Validation.Find_King (White_To_Move);
+      In_Check := King_Sq /= 0
+        and then Move_Validation.Is_Square_Attacked
+                   (King_Sq, By_White => not White_To_Move);
+      Old_EP   := Move_Validation.En_Passant_Sq;
       Gen_Pseudo (White_To_Move, L);
       for I in 1 .. L.N loop
+         Mover := Tabuleiro (L.V (I).From);
+         Is_EP := abs Mover = 1
+           and then Old_EP /= 0
+           and then L.V (I).To = Old_EP
+           and then Tabuleiro (L.V (I).To) = 0
+           and then Move_Validation.File_Of (L.V (I).From)
+                    /= Move_Validation.File_Of (L.V (I).To);
+
          Save (S);
          Make (L.V (I).From, L.V (I).To, L.V (I).Promo, White_To_Move);
-         if not Move_Validation.Is_In_Check (White_To_Move) then
+         if not In_Check
+           and then King_Sq /= 0
+           and then abs Mover /= 999
+           and then not Is_EP
+           and then not Squares_Aligned (King_Sq, L.V (I).From)
+         then
+            Is_Legal := True;
+         elsif King_Sq = 0 then
+            Is_Legal := True;
+         else
+            K_Check := (if abs Mover = 999 then L.V (I).To else King_Sq);
+            Is_Legal := not Move_Validation.Is_Square_Attacked
+              (K_Check, By_White => not White_To_Move);
+         end if;
+         if Is_Legal then
             Total := Total + Perft (Depth - 1, not White_To_Move);
          end if;
          Restore (S);
@@ -268,7 +426,7 @@ package body Move_Gen is
    --  UCI STRING CONVERSION & DIVIDE FORMATTER
    ----------------------------------------------------------------------------
    function Img (N : Long_Long_Integer) return String is
-     (Ada.Strings.Fixed.Trim (N'Img, Both));
+     (Ada.Strings.Fixed.Trim (N'Image, Both));
 
    procedure Perft_Divide (Depth : Positive; White_To_Move : Boolean) is
       L     : Move_List;
@@ -276,6 +434,7 @@ package body Move_Gen is
       Total : Long_Long_Integer := 0;
       Sub   : Long_Long_Integer;
    begin
+      pragma Assert (Move_Validation.Is_Valid_Board_State (Deep => False));
       Gen_Pseudo (White_To_Move, L);
       for I in 1 .. L.N loop
          Save (S);
@@ -287,13 +446,14 @@ package body Move_Gen is
                Sub := Perft (Depth - 1, not White_To_Move);
             end if;
             Total := Total + Sub;
-            Ada.Text_IO.Put_Line
+            UCI_Output.Put_Line_Sync
               (Move_To_UCI (L.V (I)) & " " & Img (Sub));
          end if;
          Restore (S);
       end loop;
-      Ada.Text_IO.Put_Line
-        ("perft " & Ada.Strings.Fixed.Trim (Depth'Img, Both) & " " & Img (Total));
+      UCI_Output.Put_Line_Sync
+        ("perft " & Ada.Strings.Fixed.Trim (Depth'Image, Both) & " " & Img (Total));
+      pragma Assert (Move_Validation.Is_Valid_Board_State (Deep => False));
    end Perft_Divide;
 
 end Move_Gen;

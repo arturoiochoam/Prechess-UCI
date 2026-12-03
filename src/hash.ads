@@ -1,7 +1,7 @@
 -------------------------------------------------------------------------------
 --  PRECHESS UCI - 64-BIT ZOBRIST HASHING SUBSYSTEM
 --
---  Module:        BCH_Hash
+--  Module:        Hash
 --  Language:      Ada 2022 (ISO/IEC 8652:2023)
 --  Standard:      GNAT Community / FSF GCC (-gnat2022)
 --  Author:        Arthur Matheus (UCI Layer & Hashing Engine)
@@ -35,7 +35,8 @@
 
 with TT_Types; use TT_Types;
 
-package BCH_Hash is
+package Hash is
+   pragma Elaborate_Body;
    
    ----------------------------------------------------------------------------
    --  INITIALIZATION
@@ -53,17 +54,19 @@ package BCH_Hash is
    --  Handles standard pieces [-20 .. 20] and special King codes (+/- 999).
    ----------------------------------------------------------------------------
    function Hash_Piece (Piece : Integer; Square : Integer) return Hash_Key
-     with Pre => Square in 1 .. 64;
+     with Inline, Pre => Square in 1 .. 64;
 
    --  Returns the basis key for White-to-move side-to-move toggling.
-   function Hash_Side return Hash_Key;
+   function Hash_Side return Hash_Key
+     with Inline;
 
    --  Returns the basis key for an active en-passant target square (0 = none).
    function Hash_Ep (Square : Integer) return Hash_Key
-     with Pre => Square in 0 .. 64;
+     with Inline, Pre => Square in 0 .. 64;
 
    --  Returns the basis key for the 4-bit castling rights bitmask [0 .. 15].
-   function Hash_Castling (Rights : Integer) return Hash_Key;
+   function Hash_Castling (Rights : Integer) return Hash_Key
+     with Inline, Pre => Rights in 0 .. 15;
    
    ----------------------------------------------------------------------------
    --  FULL STATE RECOMPUTATION
@@ -81,12 +84,9 @@ package BCH_Hash is
    function Compute_Hash
      (White_To_Move   : Boolean;
       Ep_Square       : Integer;
-      Castling_Rights : Integer) return Hash_Key;
+      Castling_Rights : Integer) return Hash_Key
+     with Pre => Ep_Square in 0 .. 64 and then Castling_Rights in 0 .. 15;
 
-   --  Inline leaf readers to allow compiler cross-unit folding (-gnatn2).
-   pragma Inline (Hash_Piece);
-   pragma Inline (Hash_Side);
-   pragma Inline (Hash_Ep);
-   pragma Inline (Hash_Castling);
+   --  Inline leaf readers use Ada 2022 `with Inline` aspect specs above (-gnatn2).
 
-end BCH_Hash;
+end Hash;

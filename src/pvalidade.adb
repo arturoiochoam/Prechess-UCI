@@ -13,6 +13,12 @@ with TT_Types;
 
 package body Pvalidade is
 
+   function Is_Valid_Piece (Code : Integer) return Boolean is
+     ((Code in -20 .. 20
+       and then (Code = 0 or else abs Code = 1 or else abs Code = 3
+                 or else abs Code = 4 or else abs Code = 7 or else abs Code = 20))
+      or else abs Code = 999);
+
    ----------------------------------------------------------------------------
    --  CORE MOVEMENT VALIDATION FUNCTION
    ----------------------------------------------------------------------------

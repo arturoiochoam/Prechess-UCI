@@ -2,13 +2,11 @@
 --  PRECHESS UCI - TACTICAL VERIFICATION SEARCH (Body)
 -------------------------------------------------------------------------------
 
-with Ada.Real_Time;   use Ada.Real_Time;
-with Ada.Text_IO;
 with Ada.Unchecked_Deallocation;
 with Interfaces;
 with Pvalidade;
 with Move_Validation;
-with BCH_Hash;
+with Hash;
 with Search_Integration;
 with Time_Management;
 with TT_Types;
@@ -100,22 +98,22 @@ package body Tactical_Search is
       end if;
 
       if Cur_Ep_Hashed /= 0 then
-         Cur_Key := Cur_Key xor BCH_Hash.Hash_Ep (Cur_Ep_Hashed);
+         Cur_Key := Cur_Key xor Hash.Hash_Ep (Cur_Ep_Hashed);
          Cur_Ep_Hashed := 0;
       end if;
 
       Cur_Key := Cur_Key
-        xor BCH_Hash.Hash_Side
-        xor BCH_Hash.Hash_Piece (Piece, F)
-        xor BCH_Hash.Hash_Piece (Cap, T)
-        xor BCH_Hash.Hash_Piece (Pvalidade.Tabuleiro (T), T);
+        xor Hash.Hash_Side
+        xor Hash.Hash_Piece (Piece, F)
+        xor Hash.Hash_Piece (Cap, T)
+        xor Hash.Hash_Piece (Pvalidade.Tabuleiro (T), T);
 
       if Is_EP then
          declare
             Ep_Pawn_Sq : constant Integer := (if White then T - 8 else T + 8);
             Ep_Pawn    : constant Integer := (if White then -1 else 1);
          begin
-            Cur_Key := Cur_Key xor BCH_Hash.Hash_Piece (Ep_Pawn, Ep_Pawn_Sq);
+            Cur_Key := Cur_Key xor Hash.Hash_Piece (Ep_Pawn, Ep_Pawn_Sq);
          end;
       end if;
 
@@ -129,16 +127,16 @@ package body Tactical_Search is
             Rook_Code : constant Integer := (if White then 7 else -7);
          begin
             Cur_Key := Cur_Key
-              xor BCH_Hash.Hash_Piece (Rook_Code, Rook_From)
-              xor BCH_Hash.Hash_Piece (Rook_Code, Rook_To);
+              xor Hash.Hash_Piece (Rook_Code, Rook_From)
+              xor Hash.Hash_Piece (Rook_Code, Rook_To);
          end;
       end if;
 
       New_Rights := Move_Validation.Castling_Rights_Bits;
       if New_Rights /= Old_Rights then
          Cur_Key := Cur_Key
-           xor BCH_Hash.Hash_Castling (Old_Rights)
-           xor BCH_Hash.Hash_Castling (New_Rights);
+           xor Hash.Hash_Castling (Old_Rights)
+           xor Hash.Hash_Castling (New_Rights);
       end if;
 
       New_EP := Move_Validation.En_Passant_Sq;
@@ -146,7 +144,7 @@ package body Tactical_Search is
         and then Search_Integration.Has_Legal_En_Passant_Capture (not White, New_EP)
       then
          Cur_Ep_Hashed := New_EP;
-         Cur_Key := Cur_Key xor BCH_Hash.Hash_Ep (Cur_Ep_Hashed);
+         Cur_Key := Cur_Key xor Hash.Hash_Ep (Cur_Ep_Hashed);
       end if;
 
       pragma Assert
@@ -156,13 +154,15 @@ package body Tactical_Search is
    ----------------------------------------------------------------------------
    --  Search state
    ----------------------------------------------------------------------------
-   Deadline      : Time := Clock;
-   Hard_Deadline : Time := Clock;
-   Abort_Allowed : Boolean := True;
-   Aborted       : Boolean := False;
-   Nodes         : Long_Long_Integer := 0;
-   Nodes_Global_Base : Long_Long_Integer := 0;
-   Sel           : Natural := 0;
+   Verify_Start_Stamp : Time_Management.Timestamp;
+   Verify_Hard_Ms     : Time_Management.Nonnegative_Milliseconds :=
+     Time_Management.Nonnegative_Milliseconds'Last;
+   Check_Interval     : Positive := Time_Management.Normal_Check_Interval_Nodes;
+   Check_Countdown    : Natural  := 0;
+   Aborted            : Boolean  := False;
+   Nodes              : Long_Long_Integer := 0;
+   Nodes_Global_Base  : Long_Long_Integer := 0;
+   Sel                : Natural  := 0;
    --  Number of leading quiescence plies that also search checking moves.
    Q_Check_Plies      : constant := 2;
    In_Verify_Search   : Boolean  := False;
@@ -186,10 +186,11 @@ package body Tactical_Search is
      [others => 0];
 
    procedure Tick is
-      Now : Time;
+      use type Time_Management.Nonnegative_Milliseconds;
    begin
       Nodes := Nodes + 1;
-      if Nodes mod 64 = 0 then
+      if Check_Countdown = 0 then
+         Check_Countdown := Check_Interval;
          --  Batch shared telemetry instead of a global read/modify/write on
          --  every node; Report_PV and Verify flush the tail as needed.
          TT_Types.Nodes_Searched := Nodes_Global_Base + Nodes;
@@ -198,12 +199,15 @@ package body Tactical_Search is
             Aborted := True;
             return;
          end if;
-         Now := Clock;
-         if Now >= Hard_Deadline
-           or else (Abort_Allowed and then Now >= Deadline)
-         then
-            Aborted := True;
+         if Verify_Hard_Ms < Time_Management.Nonnegative_Milliseconds'Last then
+            if Time_Management.Elapsed_Milliseconds
+                 (Verify_Start_Stamp, Time_Management.Now) >= Verify_Hard_Ms
+            then
+               Aborted := True;
+            end if;
          end if;
+      else
+         Check_Countdown := Check_Countdown - 1;
       end if;
    end Tick;
 
@@ -638,7 +642,9 @@ package body Tactical_Search is
          end;
       end if;
 
-      return Score;
+      return Integer'Max
+        (-(Mate_Threshold - 100),
+         Integer'Min (Mate_Threshold - 100, Score));
    end Evaluate_White;
 
    function Eval_Side (White : Boolean) return Integer is
@@ -649,19 +655,22 @@ package body Tactical_Search is
    ----------------------------------------------------------------------------
    function Is_Capture (M : Move_Rec) return Boolean is
      (Pvalidade.Tabuleiro (M.To) /= 0
-      or else (abs Pvalidade.Tabuleiro (M.From) = 1 and then (M.To - M.From) mod 8 /= 0));
+      or else (abs Pvalidade.Tabuleiro (M.From) = 1
+               and then Move_Validation.File_Of (M.From) /= Move_Validation.File_Of (M.To)));
 
-   function Order_Score (M : Move_Rec; Ply : Natural) return Integer is
+   function Order_Score (M : Move_Rec; Ply : Ply_Type) return Integer is
       Victim   : constant Integer := Pvalidade.Tabuleiro (M.To);
       Attacker : constant Integer := Pvalidade.Tabuleiro (M.From);
    begin
       if M.Promo = 20 then
          return 20_000 + Val (Victim);
       elsif M.Promo /= 0 then
-         return -1_000;
+         return (if Victim /= 0 then 9_000 + Val (Victim) else -1_000);
       elsif Victim /= 0 then
          return 10_000 + 10 * Val (Victim) - Val (Attacker) / 100;
-      elsif abs Attacker = 1 and then (M.To - M.From) mod 8 /= 0 then
+      elsif abs Attacker = 1
+        and then Move_Validation.File_Of (M.From) /= Move_Validation.File_Of (M.To)
+      then
          return 10_999;   --  en passant
       elsif M = Killers (Ply) (1) then
          return 8_000;
@@ -940,7 +949,12 @@ package body Tactical_Search is
    --  Quiescence: captures + queen promotions; all evasions when in check.
    ----------------------------------------------------------------------------
    function Quiesce
-     (White : Boolean; Alpha_In, Beta : Integer; Ply : Natural;
+     (White : Boolean; Alpha_In, Beta : Integer; Ply : Ply_Type;
+      QD : Natural := 0) return Integer
+     with Pre => Alpha_In < Beta;
+
+   function Quiesce
+     (White : Boolean; Alpha_In, Beta : Integer; Ply : Ply_Type;
       QD : Natural := 0) return Integer
    is
       Alpha        : Integer := Alpha_In;
@@ -967,9 +981,8 @@ package body Tactical_Search is
       end if;
 
       In_Check := Move_Validation.Is_In_Check (White);
-      Stand    := Eval_Side (White);
-      if Ply >= Max_Ply then
-         return Stand;
+      if Ply = Max_Ply then
+         return Eval_Side (White);
       end if;
 
       if In_Check then
@@ -977,6 +990,7 @@ package body Tactical_Search is
       else
          --  Check stand-pat before generating captures: avoids move generation
          --  completely on the majority of quiet stand-pat beta cutoffs.
+         Stand := Eval_Side (White);
          if Stand >= Beta then
             return Stand;
          end if;
@@ -1000,7 +1014,7 @@ package body Tactical_Search is
             if not Checks_Added and then not In_Check and then QD < Q_Check_Plies then
                Checks_Added := True;
                declare
-                  Enemy_King_Sq : constant Integer := Move_Validation.Find_King (not White);
+                  EK_Sq         : constant Integer := Move_Validation.Find_King (not White);
                   QM            : Move_Rec;
                   Abs_Mover     : Integer;
                begin
@@ -1011,7 +1025,7 @@ package body Tactical_Search is
                        and then L.N < Max_Moves
                      then
                         Abs_Mover := abs Pvalidade.Tabuleiro (QM.From);
-                        if May_Give_Check (QM.From, QM.To, Abs_Mover, Enemy_King_Sq, White) then
+                        if May_Give_Check (QM.From, QM.To, Abs_Mover, EK_Sq, White) then
                            L.N := L.N + 1;
                            L.V (L.N) := QM;
                            Sc (L.N) := -500;
@@ -1155,8 +1169,7 @@ package body Tactical_Search is
    TT_Size : Natural   := Default_TT_Size;
    TT_Mask : TT_Types.Hash_Key := TT_Types.Hash_Key (Default_TT_Size - 1);
    TT_MB_Now       : Natural := 0;   --  0 = built-in default allocation
-   TT_MB_Requested : Natural := 0;
-   pragma Atomic (TT_MB_Requested);
+   TT_MB_Requested : Natural := 0 with Atomic;
    TT_Generation : Interfaces.Unsigned_16 := 1;
    --  Slots stamped with TT_Generation (reset per Verify): drives UCI hashfull.
    TT_Used       : Natural := 0;
@@ -1206,7 +1219,7 @@ package body Tactical_Search is
          TT := new TT_Array (0 .. Natural (Pow2_Count) - 1);
       exception
          when Storage_Error =>
-            Ada.Text_IO.Put_Line
+            Search_Integration.Put_Line_Sync
               ("info string Verifier hash resize failed for" &
                Natural'Image (MB) & " MB (out of memory); using default");
             TT_MB_Requested := 0;
@@ -1242,7 +1255,10 @@ package body Tactical_Search is
    end Clear_TT;
 
    --  Mate scores are stored relative to the node, not the root.
-   function To_TT (Score : Integer; Ply : Natural) return Interfaces.Integer_16 is
+   function To_TT (Score : Integer; Ply : Ply_Type) return Interfaces.Integer_16
+     with Post => Integer (To_TT'Result) in -32767 .. 32767;
+
+   function To_TT (Score : Integer; Ply : Ply_Type) return Interfaces.Integer_16 is
       V : Integer := Score;
    begin
       if V >= Mate_Threshold then
@@ -1258,7 +1274,7 @@ package body Tactical_Search is
       return Interfaces.Integer_16 (V);
    end To_TT;
 
-   function From_TT (Score : Interfaces.Integer_16; Ply : Natural) return Integer is
+   function From_TT (Score : Interfaces.Integer_16; Ply : Ply_Type) return Integer is
       V : constant Integer := Integer (Score);
    begin
       if V >= Mate_Threshold then
@@ -1274,7 +1290,8 @@ package body Tactical_Search is
                        Flag : TT_Flag; Best : Move_Rec; Ply : Natural) is
       D8 : Interfaces.Integer_8;
    begin
-      if TT = null or else TT_Size = 0 then
+      --  Never store an interrupted/aborted subtree as a valid TT bound.
+      if Aborted or else TT = null or else TT_Size = 0 then
          return;
       end if;
       D8 := Interfaces.Integer_8 (Integer'Max (-128, Integer'Min (127, Depth)));
@@ -1317,9 +1334,41 @@ package body Tactical_Search is
    --  on quiet non-checking moves (always re-searched at full depth when
    --  they beat alpha).
    ----------------------------------------------------------------------------
+   function Is_Repetition_Draw
+     (Ply         : Ply_Type;
+      Key         : TT_Types.Hash_Key;
+      Min_Rep_Ply : Ply_Type) return Boolean
+   is
+      J     : Integer := Integer (Ply) - 2;
+      H_End : constant Integer := Search_Integration.History_Count - 1;
+      H_Beg : constant Integer :=
+        Integer'Max (1, Search_Integration.History_Count
+                        - Search_Integration.Fifty_Move_Counter);
+   begin
+      while J >= Integer (Min_Rep_Ply) loop
+         if Key_Stack (J) = Key then
+            return True;
+         end if;
+         J := J - 2;
+      end loop;
+      if Min_Rep_Ply = 0 and then Cur_Half_Move >= Ply then
+         for H in H_Beg .. H_End loop
+            if Search_Integration.History (H) = Key then
+               return True;
+            end if;
+         end loop;
+      end if;
+      return False;
+   end Is_Repetition_Draw;
+
    function Search
-     (White : Boolean; Depth_In : Integer; Alpha_In, Beta : Integer; Ply : Natural;
-      Null_Ok : Boolean := True; Min_Rep_Ply : Natural := 0) return Integer
+     (White : Boolean; Depth_In : Integer; Alpha_In, Beta : Integer; Ply : Ply_Type;
+      Null_Ok : Boolean := True; Min_Rep_Ply : Ply_Type := 0) return Integer
+     with Pre => Alpha_In < Beta;
+
+   function Search
+     (White : Boolean; Depth_In : Integer; Alpha_In, Beta : Integer; Ply : Ply_Type;
+      Null_Ok : Boolean := True; Min_Rep_Ply : Ply_Type := 0) return Integer
    is
       Depth      : Integer := Depth_In;
       Alpha      : Integer := Alpha_In;
@@ -1334,23 +1383,15 @@ package body Tactical_Search is
       K          : Natural;
       S          : Snapshot;
       Legal      : Natural := 0;
-      Key        : TT_Types.Hash_Key;
+      Key        : constant TT_Types.Hash_Key := Cur_Key;
       King_Sq    : Integer := 0;
    begin
       PV_Length (Ply) := 0;
-      if Depth <= 0 then
-         return Quiesce (White, Alpha, Beta, Ply);
-      end if;
-      Tick;
-      if Aborted then
-         return 0;
-      end if;
-      if Ply > Sel then
-         Sel := Ply;
-      end if;
+      Key_Stack (Ply) := Key;
 
-      --  FIDE 50-move draw in search (checkmate takes precedence on ply 100).
       if Ply > 0 and then Cur_Half_Move >= 100 then
+         --  FIDE 50-move draw in search (checkmate takes precedence on ply 100),
+         --  checked before dropping to Quiesce so depth-1 searches also detect it.
          if not Move_Validation.Is_In_Check (White) then
             return 0;
          end if;
@@ -1367,32 +1408,22 @@ package body Tactical_Search is
          return -Mate_Value + Ply;
       end if;
 
-      --  In-tree and game-history repetition (same side to move) = draw.
-      --  Respect Min_Rep_Ply so a null-move subtree cannot false-match across
-      --  the skipped turn.
-      Key := Cur_Key;
-      Key_Stack (Ply) := Key;
-      declare
-         J     : Integer := Ply - 2;
-         H_End : constant Integer := Search_Integration.History_Count - 1;
-         H_Beg : constant Integer :=
-           Integer'Max (1, Search_Integration.History_Count
-                           - Search_Integration.Fifty_Move_Counter);
-      begin
-         while J >= Integer (Min_Rep_Ply) loop
-            if Key_Stack (J) = Key then
-               return 0;
-            end if;
-            J := J - 2;
-         end loop;
-         if Min_Rep_Ply = 0 then
-            for H in H_Beg .. H_End loop
-               if Search_Integration.History (H) = Key then
-                  return 0;
-               end if;
-            end loop;
-         end if;
-      end;
+      --  Check in-tree and pre-root repetition BEFORE dropping to Quiesce so
+      --  horizon nodes reaching a repeated position score as draw (0).
+      if Ply > 0 and then Is_Repetition_Draw (Ply, Key, Min_Rep_Ply) then
+         return 0;
+      end if;
+
+      if Depth <= 0 then
+         return Quiesce (White, Alpha, Beta, Ply);
+      end if;
+      Tick;
+      if Aborted then
+         return 0;
+      end if;
+      if Ply > Sel then
+         Sel := Ply;
+      end if;
 
       --  TT probe
       if TT /= null and then TT_Size > 0 then
@@ -1432,11 +1463,11 @@ package body Tactical_Search is
             Save (S);
             Save_Key (KS);
             if Cur_Ep_Hashed /= 0 then
-               Cur_Key := Cur_Key xor BCH_Hash.Hash_Ep (Cur_Ep_Hashed);
+               Cur_Key := Cur_Key xor Hash.Hash_Ep (Cur_Ep_Hashed);
                Cur_Ep_Hashed := 0;
             end if;
             Move_Validation.En_Passant_Sq := 0;
-            Cur_Key := Cur_Key xor BCH_Hash.Hash_Side;
+            Cur_Key := Cur_Key xor Hash.Hash_Side;
             Cur_Half_Move := 0;
             Score := -Search
               (not White, Depth - 3, -Beta, -Beta + 1, Ply + 1,
@@ -1595,17 +1626,38 @@ package body Tactical_Search is
       Searchmoves_Filter : Move_Gen.Move_List := Empty_Move_List;
       Mate_Target        : Natural := 0) return Verify_Result
    is
-      R          : Verify_Result;
-      Root_State : Snapshot;
-      L          : Move_List;
-      Chosen_Idx : Natural := 0;
-      Prev_Best  : Natural := 0;
+      use type Time_Management.Nonnegative_Milliseconds;
+      R                   : Verify_Result;
+      Root_State          : Snapshot;
+      L                   : Move_List;
+      Chosen_Idx          : Natural := 0;
+      Prev_Best           : Natural := 0;
+      Active_B            : constant Time_Management.Time_Budget :=
+        Time_Management.Current_Budget;
+      Start_Total_Elapsed : constant Time_Management.Nonnegative_Milliseconds :=
+        Time_Management.Elapsed_Ms_64;
+      Prev_Iter_Ms        : Time_Management.Nonnegative_Milliseconds := 0;
+      Cur_Iter_Ms         : Time_Management.Nonnegative_Milliseconds := 0;
+      Prev_Best_Move      : Move_Rec := No_Move;
+      Prev_Best_Score     : Integer  := 0;
+      Stable_Iterations   : Natural  := 0;
+      Best_Move_Changed   : Boolean  := False;
+      Score_Delta_Cp      : Natural  := 0;
    begin
+      pragma Assert (Move_Validation.Is_Valid_Board_State (Deep => False));
       Save (Root_State);
       Aborted  := False;
       Nodes    := 0;
       Nodes_Global_Base := TT_Types.Nodes_Searched;
       Sel      := 0;
+
+      --  Zero-budget or pre-aborted entry: immediately preserve caller fallback.
+      Time_Management.Check_Time;
+      if Budget_Ms = 0 or else Time_Management.Search_Aborted then
+         Restore (Root_State);
+         return R;
+      end if;
+
       Killers  := [others => [others => No_Move]];
       Apply_Hash_Resize;
       --  Generation stamping replaces full-table clearing between calls.
@@ -1619,9 +1671,32 @@ package body Tactical_Search is
          TT_Generation := 1;
       end if;
       TT_Used := 0;
-      Deadline := Clock + Milliseconds (Integer'Max (Budget_Ms, 1));
-      Hard_Deadline := Deadline + Milliseconds
-        (Integer'Min (50, Integer'Max (5, Budget_Ms / 10)));
+
+      Verify_Start_Stamp := Time_Management.Now;
+      Check_Interval     := Time_Management.Recommended_Check_Interval;
+      Check_Countdown    := Check_Interval;
+      if Budget_Ms >= 86_400_000 and then Active_B.Unbounded then
+         Verify_Hard_Ms := Time_Management.Nonnegative_Milliseconds'Last;
+      else
+         Verify_Hard_Ms := Time_Management.Nonnegative_Milliseconds (Budget_Ms);
+         --  Never exceed Time_Management's remaining hard deadline.
+         if not Active_B.Unbounded then
+            declare
+               Rem_Hard : constant Time_Management.Nonnegative_Milliseconds :=
+                 Time_Management.Saturating_Subtract
+                   (Time_Management.Hard_Limit_Ms, Start_Total_Elapsed);
+            begin
+               if Rem_Hard < Verify_Hard_Ms then
+                  Verify_Hard_Ms := Rem_Hard;
+               end if;
+            end;
+         end if;
+      end if;
+
+      if Verify_Hard_Ms = 0 then
+         Restore (Root_State);
+         return R;
+      end if;
 
       Generate_Legal_Moves (White_To_Move, L);
       if Searchmoves_Filter.N > 0 then
@@ -1686,10 +1761,76 @@ package body Tactical_Search is
       Key_Stack (0) := Cur_Key;
 
       for D in 1 .. Max_Depth loop
-         --  Depth 1 is exempt only from the private soft deadline; shared
-         --  aborts (stop, node limit) still bound it via Tick.
-         Abort_Allowed := D > 1;
+         --  Before starting depth D > 1 on a bounded search, enforce the soft
+         --  limit (adjusted for stability/complexity) and advisory iteration
+         --  prediction so we do not launch doomed partial iterations. Refresh
+         --  Current_Budget dynamically so a mid-search ponderhit transition
+         --  enforces the newly activated soft/hard deadlines.
          declare
+            Cur_B : constant Time_Management.Time_Budget :=
+              Time_Management.Current_Budget;
+            Bounded_Now : constant Boolean :=
+              (not Cur_B.Unbounded)
+              or else Verify_Hard_Ms < Time_Management.Nonnegative_Milliseconds'Last;
+         begin
+            if D > 1 and then Bounded_Now then
+               Time_Management.Check_Time;
+               exit when Time_Management.Search_Aborted;
+               declare
+                  Elapsed_V : constant Time_Management.Nonnegative_Milliseconds :=
+                    Time_Management.Elapsed_Milliseconds
+                      (Verify_Start_Stamp, Time_Management.Now);
+                  Cur_Elapsed : constant Time_Management.Nonnegative_Milliseconds :=
+                    Time_Management.Elapsed_Ms_64;
+                  Eff_Soft_V : Time_Management.Nonnegative_Milliseconds;
+               begin
+                  if Cur_B.Unbounded then
+                     --  Unbounded modes (go depth / go nodes / go infinite / ponder):
+                     --  only stop between iterations if caller's wall cap elapsed.
+                     exit when Elapsed_V >= Verify_Hard_Ms;
+                  else
+                     declare
+                        Adj_Total : constant Time_Management.Nonnegative_Milliseconds :=
+                          Time_Management.Adjusted_Soft_Limit_Ms
+                            (Budget                  => Cur_B,
+                             Completed_Depth         => D - 1,
+                             Stable_Iterations       => Stable_Iterations,
+                             Best_Move_Changed       => Best_Move_Changed,
+                             Score_Delta_Cp          => Score_Delta_Cp,
+                             Single_Competitive_Root => (L.N = 1));
+                        Eff_Elapsed : constant Time_Management.Nonnegative_Milliseconds :=
+                          (if Active_B.Unbounded then Cur_Elapsed else Elapsed_V);
+                        Eff_Hard : constant Time_Management.Nonnegative_Milliseconds :=
+                          (if Active_B.Unbounded then Cur_B.Hard_Limit_Ms
+                           else Time_Management.Nonnegative_Milliseconds'Min
+                             (Verify_Hard_Ms,
+                              Time_Management.Saturating_Subtract
+                                (Cur_B.Hard_Limit_Ms, Start_Total_Elapsed)));
+                     begin
+                        if Active_B.Unbounded then
+                           Eff_Soft_V := Adj_Total;
+                        else
+                           Eff_Soft_V := Time_Management.Nonnegative_Milliseconds'Min
+                             (Eff_Hard,
+                              Time_Management.Saturating_Subtract
+                                (Adj_Total, Start_Total_Elapsed));
+                        end if;
+                        exit when not Time_Management.Should_Start_Next_Iteration
+                          (Elapsed_Ms        => Eff_Elapsed,
+                           Prev_Iter_Ms      => Prev_Iter_Ms,
+                           Cur_Iter_Ms       => Cur_Iter_Ms,
+                           Effective_Soft_Ms => Eff_Soft_V,
+                           Hard_Limit_Ms     => Eff_Hard,
+                           Completed_Depth   => D - 1,
+                           Emergency_Mode    => Cur_B.Emergency_Mode);
+                     end;
+                  end if;
+               end;
+            end if;
+         end;
+
+         declare
+            Iter_Start : constant Time_Management.Timestamp := Time_Management.Now;
             Sc        : Score_Array;
             S         : Snapshot;
             Score     : Integer;
@@ -1699,7 +1840,6 @@ package body Tactical_Search is
             It_Idx    : Natural := Chosen_Idx;
             It_PV     : PV_Array;
             It_PV_Len : Natural := 0;
-            Better    : Boolean := False;
             K         : Natural;
             Chosen_PV     : PV_Array;
             Chosen_PV_Len : Natural := 0;
@@ -1723,7 +1863,7 @@ package body Tactical_Search is
                R.Chosen_Score := It_Chosen;
                R.Best_Score   := It_Best;
                R.Best         := L.V (It_Idx);
-               --  Only override the cascade on robust evidence: a completed
+               --  Only override the cascade on solid evidence: a completed
                --  depth >= 6, a gap >= 250 cp, or a mate on either side.
                R.Replaced     := It_Idx /= Chosen_Idx
                  and then (Chosen_Idx = 0
@@ -1771,13 +1911,18 @@ package body Tactical_Search is
                then
                   Alpha := 0;
                else
-                  Alpha :=
-                    (if abs Score >= Mate_Threshold then Score
-                     else Integer (Long_Long_Integer'Min
-                            (Long_Long_Integer (Infinity - 1),
-                             Long_Long_Integer (Score) + Long_Long_Integer
-                               ((if (for some I in 1 .. L.N => L.V (I).Promo /= 0)
-                                 then Natural'Min (1, Margin_Cp) else Margin_Cp)) - 1)));
+                  declare
+                     Eff_Margin : constant Natural :=
+                       (if (for some I in 1 .. L.N => L.V (I).Promo /= 0)
+                        then Natural'Min (1, Margin_Cp) else Margin_Cp);
+                  begin
+                     Alpha :=
+                       (if abs Score >= Mate_Threshold then Score
+                        elsif Eff_Margin = 0 then Score
+                        else Integer (Long_Long_Integer'Min
+                               (Long_Long_Integer (Infinity - 1),
+                                Long_Long_Integer (Score) + Long_Long_Integer (Eff_Margin) - 1)));
+                  end;
                end if;
             else
                Alpha := -Infinity;
@@ -1811,17 +1956,14 @@ package body Tactical_Search is
                   Alpha   := Score;
                   It_Best := Score;
                   It_Idx  := K;
-                  Better  := True;
                   Capture_PV (K);
                end if;
             end loop;
 
             if Aborted then
-               --  Discard partial iterations once depth 1 has completed so
-               --  R.Depth strictly matches the deepest finished iteration.
-               if not R.Valid and then Better and then Chosen_Idx /= 0 then
-                  Commit;
-               end if;
+               --  Always discard an interrupted iteration (including depth 1)
+               --  so R strictly preserves the deepest fully completed depth
+               --  or remains R.Valid = False (caller uses legal fallback).
                exit;
             end if;
 
@@ -1829,6 +1971,27 @@ package body Tactical_Search is
                It_Idx := 1;   --  cascade move illegal and nothing searched
             end if;
             Commit;
+
+            --  Update per-iteration telemetry for soft-limit stability & prediction.
+            Prev_Iter_Ms := Cur_Iter_Ms;
+            Cur_Iter_Ms  := Time_Management.Elapsed_Milliseconds
+              (Iter_Start, Time_Management.Now);
+            if D = 1 then
+               Best_Move_Changed := False;
+               Stable_Iterations := 1;
+               Score_Delta_Cp    := 0;
+            else
+               Best_Move_Changed := (R.Best /= Prev_Best_Move);
+               if Best_Move_Changed then
+                  Stable_Iterations := 1;
+               else
+                  Stable_Iterations := Stable_Iterations + 1;
+               end if;
+               Score_Delta_Cp := Natural (abs (R.Best_Score - Prev_Best_Score));
+            end if;
+            Prev_Best_Move  := R.Best;
+            Prev_Best_Score := R.Best_Score;
+
             if Report_Progress then
                TT_Types.Nodes_Searched := Nodes_Global_Base + Nodes;
                declare
@@ -1867,6 +2030,7 @@ package body Tactical_Search is
       Verify_Attack_Eval := False;
       Verify_Development := False;
       Restore (Root_State);
+      pragma Assert (Move_Validation.Is_Valid_Board_State (Deep => False));
       return R;
    exception
       when others =>

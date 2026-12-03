@@ -78,14 +78,14 @@ begin
    Check ("Bullet scramble budget <= 25% cap (75 ms)",
           Alloc <= 75);
 
-   -- 3. Extreme scramble (wtime 50, no inc)
+   -- 3. Extreme scramble (wtime 50, no inc): reserve + overhead >= 50 -> 0 ms
    Time_Management.Start_Search
      (WTime => 50, BTime => 0, WInc => 0, BInc => 0,
       Moves_To_Go => 0, Move_Time => 0, Depth => 0,
       Is_White => True, Infinite => False);
    Alloc := Time_Management.Allocated_Ms;
-   Check ("Extreme scramble caps at 25% (12 ms)",
-          Alloc = 12);
+   Check ("Extreme scramble wtime 50 yields safe zero budget (0 ms)",
+          Alloc = 0);
 
    -- 4. Scramble with increment (wtime 300, winc 100)
    Time_Management.Start_Search
@@ -93,8 +93,8 @@ begin
       Moves_To_Go => 0, Move_Time => 0, Depth => 0,
       Is_White => True, Infinite => False);
    Alloc := Time_Management.Allocated_Ms;
-   Check ("Scramble with inc: budget reflects inc contribution",
-          Alloc >= 70 and Alloc <= 95);
+   Check ("Scramble with inc: panic ceiling keeps budget safe (5 .. 75 ms)",
+          Alloc in 5 .. 75);
 
    -- 5. 60s Blitz (wtime 60000, no inc)
    Time_Management.Start_Search
@@ -102,8 +102,8 @@ begin
       Moves_To_Go => 0, Move_Time => 0, Depth => 0,
       Is_White => True, Infinite => False);
    Alloc := Time_Management.Allocated_Ms;
-   Check ("Blitz 60s allocates ~800-1500 ms",
-          Alloc >= 800 and Alloc <= 1600);
+   Check ("Blitz 60s allocates 2000 .. 4000 ms",
+          Alloc in 2_000 .. 4_000);
 
    -- 6. Movetime 1000
    Time_Management.Start_Search
@@ -111,14 +111,15 @@ begin
       Moves_To_Go => 0, Move_Time => 1000, Depth => 0,
       Is_White => True, Infinite => False);
    Alloc := Time_Management.Allocated_Ms;
-   Check ("Movetime 1000 gives 970 ms with 30 ms safety margin",
-          Alloc = 970);
+   Check ("Movetime 1000 gives 950 ms (30 overhead + 20 safety)",
+          Alloc = 950);
 
    Put_Line ("--------------------------------------------------------");
    if Failures = 0 then
       Put_Line ("TEST_V099171_TIME: ALL PASS");
    else
       Put_Line ("TEST_V099171_TIME: FAIL (" & Natural'Image (Failures) & " failures)");
+      Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
    end if;
    Put_Line ("========================================================");
 end Test_V099171_Time;

@@ -20,7 +20,7 @@ with Interfaces;  use Interfaces;
 with Time_Management;
 with TT_Types;    use TT_Types;
 with TT_Table;
-with BCH_Hash;
+with Hash;
 with Move_Validation;
 with Move_Gen;
 with Pvalidade;
@@ -136,17 +136,17 @@ begin
      ("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", Dummy_White);
 
    declare
-      Key_White_KQkq : constant Hash_Key := BCH_Hash.Compute_Hash
+      Key_White_KQkq : constant Hash_Key := Hash.Compute_Hash
         (White_To_Move => True, Ep_Square => 0, Castling_Rights => 15);
-      Key_Black_KQkq : constant Hash_Key := BCH_Hash.Compute_Hash
+      Key_Black_KQkq : constant Hash_Key := Hash.Compute_Hash
         (White_To_Move => False, Ep_Square => 0, Castling_Rights => 15);
-      Key_White_None : constant Hash_Key := BCH_Hash.Compute_Hash
+      Key_White_None : constant Hash_Key := Hash.Compute_Hash
         (White_To_Move => True, Ep_Square => 0, Castling_Rights => 0);
-      Key_White_K    : constant Hash_Key := BCH_Hash.Compute_Hash
+      Key_White_K    : constant Hash_Key := Hash.Compute_Hash
         (White_To_Move => True, Ep_Square => 0, Castling_Rights => 1);
-      Key_White_Q    : constant Hash_Key := BCH_Hash.Compute_Hash
+      Key_White_Q    : constant Hash_Key := Hash.Compute_Hash
         (White_To_Move => True, Ep_Square => 0, Castling_Rights => 2);
-      Key_White_k_ep : constant Hash_Key := BCH_Hash.Compute_Hash
+      Key_White_k_ep : constant Hash_Key := Hash.Compute_Hash
         (White_To_Move => True, Ep_Square => 21, Castling_Rights => 15);
    begin
       Check ("Side-to-move differentiates Zobrist hash key",

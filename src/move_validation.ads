@@ -35,6 +35,12 @@ with Interfaces; use Interfaces;
 package Move_Validation is
    pragma Elaborate_Body;
 
+   subtype Square_Index    is Integer range 1 .. 64;
+   subtype Optional_Square is Integer range 0 .. 64;
+   subtype Rank_Index      is Integer range 1 .. 8;
+   subtype File_Index      is Integer range 1 .. 8;
+   subtype Castling_Mask   is Integer range 0 .. 15;
+
    ----------------------------------------------------------------------------
    --  FIDE GAME STATE ATTRIBUTES
    ----------------------------------------------------------------------------
@@ -44,7 +50,7 @@ package Move_Validation is
    Black_Castling_Q : Boolean := True;
 
    --  0 indicates no active en-passant target square; otherwise 1 .. 64.
-   En_Passant_Sq : Integer := 0;
+   En_Passant_Sq : Optional_Square := 0;
 
    ----------------------------------------------------------------------------
    --  STATE INITIALIZATION & SYNCHRONIZATION
@@ -62,27 +68,31 @@ package Move_Validation is
    --    Bit 2: Black Kingside  (O-O)
    --    Bit 3: Black Queenside (O-O-O)
    function Castling_Rights_Bits return Integer
-     with Post => Castling_Rights_Bits'Result in 0 .. 15;
+     with Inline, Post => Castling_Rights_Bits'Result in 0 .. 15;
 
    ----------------------------------------------------------------------------
    --  COORDINATE ARITHMETIC & GEOMETRY (INLINED)
    ----------------------------------------------------------------------------
    function Rank_Of (Sq : Integer) return Integer
-     with Pre  => Sq in 1 .. 64,
+     with Inline,
+          Pre  => Sq in 1 .. 64,
           Post => Rank_Of'Result in 1 .. 8;
 
    function File_Of (Sq : Integer) return Integer
-     with Pre  => Sq in 1 .. 64,
+     with Inline,
+          Pre  => Sq in 1 .. 64,
           Post => File_Of'Result in 1 .. 8;
 
    function Square_Of (Rank, File : Integer) return Integer
-     with Pre  => Rank in 1 .. 8 and then File in 1 .. 8,
+     with Inline,
+          Pre  => Rank in 1 .. 8 and then File in 1 .. 8,
           Post => Square_Of'Result in 1 .. 64;
 
    --  Re-orients the square across the horizontal axis (Rank r -> 9 - r)
    --  for the legacy engine's internal perspective.
    function Mirror_Square (Sq : Integer) return Integer
-     with Pre  => Sq in 1 .. 64,
+     with Inline,
+          Pre  => Sq in 1 .. 64,
           Post => Mirror_Square'Result in 1 .. 64;
 
    ----------------------------------------------------------------------------
@@ -102,6 +112,21 @@ package Move_Validation is
    function Occupied_Bitmask return Interfaces.Unsigned_64
      with Inline;
 
+   function Is_Valid_Piece_Code (Piece : Integer) return Boolean
+     with Inline;
+
+   --  Non-mutating structural position invariant checker over global board and
+   --  Move_Validation state (preserves the 1D mailbox representation).
+   --  Deep => False: fast core invariants (exact 1+1 kings, valid piece codes, EP 0..64).
+   --  Deep => True : adds pawn rank/count limits, piece totals, castling rook/king
+   --                 placement, EP rank/square/adjacent-pawn plausibility.
+   function Is_Valid_Board_State
+     (Deep          : Boolean := False;
+      Require_Kings : Boolean := True) return Boolean;
+
+   --  Enforces castling rights on king/rook placement, leaving non-castling state untouched.
+   procedure Sync_Castling_Rights_To_Board;
+
    function Is_Ray_Clear (From_Sq, To_Sq : Integer) return Boolean
      with Inline, Pre => From_Sq in 1 .. 64 and then To_Sq in 1 .. 64;
 
@@ -111,15 +136,16 @@ package Move_Validation is
    --  Evaluates whether target square `Sq` is under attack by any piece of side `By_White`.
    --  Pawns are evaluated via direct diagonal attack geometries (not via `Pvalidade.Validade`).
    function Is_Square_Attacked (Sq : Integer; By_White : Boolean) return Boolean
-     with Pre => Sq in 1 .. 64;
+     with Inline, Pre => Sq in 1 .. 64;
 
    --  Locates the King (+999 or -999) for the specified color.
    --  Returns 0 only if no King exists on the board.
    function Find_King (White_King : Boolean) return Integer
-     with Post => Find_King'Result in 0 .. 64;
+     with Inline, Post => Find_King'Result in 0 .. 64;
 
    --  Returns True iff the specified King is currently in check.
-   function Is_In_Check (White_King : Boolean) return Boolean;
+   function Is_In_Check (White_King : Boolean) return Boolean
+     with Inline;
 
    ----------------------------------------------------------------------------
    --  FIDE CASTLING MECHANICS (Article 3.8.2)
@@ -144,15 +170,6 @@ package Move_Validation is
    procedure Update_Rights_After_Move
      (From_Sq, To_Sq : Integer; Moved_Piece : Integer);
 
-   --  Pragma Inline directives for hot execution paths.
-   pragma Inline (Rank_Of);
-   pragma Inline (File_Of);
-   pragma Inline (Square_Of);
-   pragma Inline (Mirror_Square);
-   pragma Inline (Castling_Rights_Bits);
-   --  0.9.9.17.20: attack/check probes run 60-100x per search node.
-   pragma Inline (Is_Square_Attacked);
-   pragma Inline (Find_King);
-   pragma Inline (Is_In_Check);
+   --  Hot execution paths use Ada 2022 `with Inline` aspect specs above.
 
 end Move_Validation;

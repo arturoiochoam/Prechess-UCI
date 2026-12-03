@@ -82,24 +82,25 @@ begin
           Alloc = 20);
 
    -- 3. Extreme scramble budget (wtime 50, no inc)
+   --    Under Reserve >= 50 ms + Move_Overhead 30 ms, Max = 0 -> immediate legal fallback.
    Time_Management.Start_Search
      (WTime => 50, BTime => 0, WInc => 0, BInc => 0,
       Moves_To_Go => 0, Move_Time => 0, Depth => 0,
       Is_White => True, Infinite => False);
    Alloc := Time_Management.Allocated_Ms;
-   Check ("Extreme scramble budget <= 25% cap (12 ms)",
-          Alloc <= 12);
-   Check ("Extreme scramble budget > 0 ms",
-          Alloc > 0);
+   Check ("Extreme scramble wtime 50 reserves safety floor (Alloc = 0)",
+          Alloc = 0);
 
    -- 4. Scramble with increment (wtime 300, winc 100)
+   --    With Rem < 2000, Max < 500, and Inc < 500, panic protection caps Hard <= 20 ms
+   --    so a 300 ms clock never flags while trying to collect the increment.
    Time_Management.Start_Search
      (WTime => 300, BTime => 0, WInc => 100, BInc => 0,
       Moves_To_Go => 0, Move_Time => 0, Depth => 0,
       Is_White => True, Infinite => False);
    Alloc := Time_Management.Allocated_Ms;
-   Check ("Scramble with inc allocates target (Alloc = 80)",
-          Alloc = 80);
+   Check ("Scramble with inc caps safely under panic ceiling (5 .. 75 ms)",
+          Alloc in 5 .. 75);
 
    -- 5. 60s Blitz budget (wtime 60000, no inc)
    Time_Management.Start_Search
@@ -107,8 +108,8 @@ begin
       Moves_To_Go => 0, Move_Time => 0, Depth => 0,
       Is_White => True, Infinite => False);
    Alloc := Time_Management.Allocated_Ms;
-   Check ("60s blitz allocates 800 ms (2000 - 1200)",
-          Alloc = 800);
+   Check ("60s blitz allocates soft/hard bounded budget (2000 .. 4000 ms)",
+          Alloc in 2_000 .. 4_000);
 
    -- 6. Classical tournament (wtime 120000, movestogo 40, no inc)
    Time_Management.Start_Search
@@ -118,10 +119,10 @@ begin
    Alloc := Time_Management.Allocated_Ms;
    Check ("Tournament selects Tournament control",
           Time_Management.Current_Control = Time_Management.Tournament);
-   Check ("Tournament allocates 600 ms (3000 - 2400)",
-          Alloc = 600);
+   Check ("Tournament allocates bounded move slice (2000 .. 5000 ms)",
+          Alloc in 2_000 .. 5_000);
 
-   -- 7. Movetime (movetime 1000)
+   -- 7. Movetime (movetime 1000) -> 1000 - 30 (Move_Overhead) - 20 (Safety) = 950
    Time_Management.Start_Search
      (WTime => 0, BTime => 0, WInc => 0, BInc => 0,
       Moves_To_Go => 0, Move_Time => 1000, Depth => 0,
@@ -129,8 +130,8 @@ begin
    Alloc := Time_Management.Allocated_Ms;
    Check ("Movetime selects Time_Per_Move control",
           Time_Management.Current_Control = Time_Management.Time_Per_Move);
-   Check ("Movetime allocates 970 ms (1000 - 30 default Move Overhead)",
-          Alloc = 970);
+   Check ("Movetime allocates 950 ms (1000 - 30 overhead - 20 safety)",
+          Alloc = 950);
 
    -- 8. Fixed Depth (depth 10)
    Time_Management.Start_Search

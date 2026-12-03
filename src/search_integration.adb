@@ -1,9 +1,10 @@
 with Ada.Characters.Handling;
+with Ada.Characters.Latin_1;
 with Ada.Strings.Fixed;
-with Ada.Text_IO;
-with Pvalidade;
+with Ada.Strings.Maps;
+with UCI_Output;
 with Move_Validation;
-with BCH_Hash;
+with Hash;
 with TT_Table;
 with Time_Management;
 with Move_Gen;
@@ -25,13 +26,15 @@ package body Search_Integration is
    --  Game history / draw rules
    ------------------------------------------------------------------
 
-   Side_To_Move_White : Boolean := True;
+   Side_To_Move_White       : Boolean := True;
+   Current_Full_Move_Number : Positive := 1;
 
    procedure Reset_Game is
    begin
       History_Count := 0;
       Fifty_Move_Counter := 0;
       Side_To_Move_White := True;
+      Current_Full_Move_Number := 1;
       Move_Validation.Reset_State;
    end Reset_Game;
 
@@ -195,12 +198,392 @@ package body Search_Integration is
 
    function Root_Position_Key (White_To_Move : Boolean) return TT_Types.Hash_Key is
    begin
-      return BCH_Hash.Compute_Hash
+      return Hash.Compute_Hash
         (White_To_Move   => White_To_Move,
          Ep_Square       => Hash_Ep_For_Repetition
                               (White_To_Move, Move_Validation.En_Passant_Sq),
          Castling_Rights => Move_Validation.Castling_Rights_Bits);
    end Root_Position_Key;
+
+   function Capture_Position (White_To_Move : Boolean) return Position_Type is
+      Pos : Position_Type;
+   begin
+      Pos.Board            := Pvalidade.Tabuleiro;
+      Pos.White_To_Move    := White_To_Move;
+      Pos.White_Castling_K := Move_Validation.White_Castling_K;
+      Pos.White_Castling_Q := Move_Validation.White_Castling_Q;
+      Pos.Black_Castling_K := Move_Validation.Black_Castling_K;
+      Pos.Black_Castling_Q := Move_Validation.Black_Castling_Q;
+      Pos.En_Passant_Sq    := Move_Validation.En_Passant_Sq;
+      Pos.Half_Move_Clock  := Natural'Max (0, Fifty_Move_Counter);
+      Pos.Full_Move_Number := Current_Full_Move_Number;
+      Pos.Position_Key     := Root_Position_Key (White_To_Move);
+      return Pos;
+   end Capture_Position;
+
+   procedure Restore_Position (Pos : Position_Type) is
+   begin
+      Pvalidade.Tabuleiro              := Pos.Board;
+      Side_To_Move_White               := Pos.White_To_Move;
+      Move_Validation.White_Castling_K := Pos.White_Castling_K;
+      Move_Validation.White_Castling_Q := Pos.White_Castling_Q;
+      Move_Validation.Black_Castling_K := Pos.Black_Castling_K;
+      Move_Validation.Black_Castling_Q := Pos.Black_Castling_Q;
+      Move_Validation.En_Passant_Sq    := Pos.En_Passant_Sq;
+      Fifty_Move_Counter               := Pos.Half_Move_Clock;
+      Current_Full_Move_Number         := Pos.Full_Move_Number;
+      pprechess2.Invalidate_Cascade_Cache;
+   end Restore_Position;
+
+   function Serialize_FEN (Pos : Position_Type) return String is
+      Buf : String (1 .. 160);
+      Len : Natural := 0;
+
+      procedure Push_Char (C : Character) is
+      begin
+         Len := Len + 1;
+         Buf (Len) := C;
+      end Push_Char;
+
+      procedure Push_Str (S : String) is
+      begin
+         for Ch of S loop
+            Push_Char (Ch);
+         end loop;
+      end Push_Str;
+
+      function Piece_Char (P : Integer) return Character is
+      begin
+         case P is
+            when 1    => return 'P';
+            when 4    => return 'N';
+            when 3    => return 'B';
+            when 7    => return 'R';
+            when 20   => return 'Q';
+            when 999  => return 'K';
+            when -1   => return 'p';
+            when -4   => return 'n';
+            when -3   => return 'b';
+            when -7   => return 'r';
+            when -20  => return 'q';
+            when -999 => return 'k';
+            when others => return '?';
+         end case;
+      end Piece_Char;
+   begin
+      for R in reverse 1 .. 8 loop
+         declare
+            Empty : Natural := 0;
+            Sq, P : Integer;
+         begin
+            for F in 1 .. 8 loop
+               Sq := Move_Validation.Square_Of (R, F);
+               P  := Pos.Board (Sq);
+               if P = 0 then
+                  Empty := Empty + 1;
+               else
+                  if Empty > 0 then
+                     Push_Char (Character'Val (Character'Pos ('0') + Empty));
+                     Empty := 0;
+                  end if;
+                  Push_Char (Piece_Char (P));
+               end if;
+            end loop;
+            if Empty > 0 then
+               Push_Char (Character'Val (Character'Pos ('0') + Empty));
+            end if;
+            if R > 1 then
+               Push_Char ('/');
+            end if;
+         end;
+      end loop;
+
+      Push_Char (' ');
+      Push_Char ((if Pos.White_To_Move then 'w' else 'b'));
+      Push_Char (' ');
+
+      if not (Pos.White_Castling_K or else Pos.White_Castling_Q
+              or else Pos.Black_Castling_K or else Pos.Black_Castling_Q)
+      then
+         Push_Char ('-');
+      else
+         if Pos.White_Castling_K then Push_Char ('K'); end if;
+         if Pos.White_Castling_Q then Push_Char ('Q'); end if;
+         if Pos.Black_Castling_K then Push_Char ('k'); end if;
+         if Pos.Black_Castling_Q then Push_Char ('q'); end if;
+      end if;
+
+      Push_Char (' ');
+      if Pos.En_Passant_Sq in 1 .. 64 then
+         Push_Char (Character'Val (Character'Pos ('a') + Move_Validation.File_Of (Pos.En_Passant_Sq) - 1));
+         Push_Char (Character'Val (Character'Pos ('1') + Move_Validation.Rank_Of (Pos.En_Passant_Sq) - 1));
+      else
+         Push_Char ('-');
+      end if;
+
+      Push_Char (' ');
+      Push_Str (Ada.Strings.Fixed.Trim (Integer'Image (Pos.Half_Move_Clock), Ada.Strings.Left));
+      Push_Char (' ');
+      Push_Str (Ada.Strings.Fixed.Trim (Integer'Image (Pos.Full_Move_Number), Ada.Strings.Left));
+      return Buf (1 .. Len);
+   end Serialize_FEN;
+
+   FEN_Whitespace_Set : constant Ada.Strings.Maps.Character_Set :=
+     Ada.Strings.Maps.To_Set
+       (" " & Ada.Characters.Latin_1.HT & Ada.Characters.Latin_1.CR
+        & Ada.Characters.Latin_1.LF);
+
+   function Deserialize_FEN
+     (FEN                     : String;
+      Pos                     : out Position_Type;
+      Check_Opponent_In_Check : Boolean := True) return Boolean
+   is
+      Saved    : constant Position_Type := Capture_Position (Side_To_Move_White);
+      Saved_HC : constant Integer := History_Count;
+      Saved_H1 : constant Hash_Key :=
+        (if History_Count >= 1 then History (1) else 0);
+      W        : Boolean := True;
+      Parsed   : Boolean := False;
+      Trim_F   : constant String :=
+        Ada.Strings.Fixed.Trim (FEN, FEN_Whitespace_Set, FEN_Whitespace_Set);
+
+      procedure Restore_Global_State is
+      begin
+         Restore_Position (Saved);
+         History_Count := Saved_HC;
+         if Saved_HC >= 1 then
+            History (1) := Saved_H1;
+         end if;
+      end Restore_Global_State;
+   begin
+      Parsed := Try_Parse_FEN
+        (Trim_F, W, Check_Opponent_In_Check => Check_Opponent_In_Check);
+      if Parsed then
+         Pos := Capture_Position (W);
+      end if;
+      Restore_Global_State;
+      return Parsed;
+   exception
+      when others =>
+         Restore_Global_State;
+         return False;
+   end Deserialize_FEN;
+
+   function Equal_Position_Semantic (A, B : Position_Type) return Boolean is
+      use type Pvalidade.Board_Array;
+      Saved   : constant Position_Type := Capture_Position (Side_To_Move_White);
+      EP_A    : Integer := 0;
+      EP_B    : Integer := 0;
+   begin
+      if A.Board /= B.Board
+        or else A.White_To_Move /= B.White_To_Move
+        or else A.White_Castling_K /= B.White_Castling_K
+        or else A.White_Castling_Q /= B.White_Castling_Q
+        or else A.Black_Castling_K /= B.Black_Castling_K
+        or else A.Black_Castling_Q /= B.Black_Castling_Q
+      then
+         return False;
+      end if;
+      if A.En_Passant_Sq /= 0 then
+         Restore_Position (A);
+         if Has_Legal_En_Passant_Capture (A.White_To_Move, A.En_Passant_Sq) then
+            EP_A := A.En_Passant_Sq;
+         end if;
+      end if;
+      if B.En_Passant_Sq /= 0 then
+         Restore_Position (B);
+         if Has_Legal_En_Passant_Capture (B.White_To_Move, B.En_Passant_Sq) then
+            EP_B := B.En_Passant_Sq;
+         end if;
+      end if;
+      Restore_Position (Saved);
+      return EP_A = EP_B;
+   exception
+      when others =>
+         Restore_Position (Saved);
+         return False;
+   end Equal_Position_Semantic;
+
+   function Equal_Position_Structural (A, B : Position_Type) return Boolean is
+      use type Pvalidade.Board_Array;
+   begin
+      return A.Board = B.Board
+        and then A.White_To_Move = B.White_To_Move
+        and then A.White_Castling_K = B.White_Castling_K
+        and then A.White_Castling_Q = B.White_Castling_Q
+        and then A.Black_Castling_K = B.Black_Castling_K
+        and then A.Black_Castling_Q = B.Black_Castling_Q
+        and then A.En_Passant_Sq = B.En_Passant_Sq
+        and then A.Half_Move_Clock = B.Half_Move_Clock
+        and then A.Full_Move_Number = B.Full_Move_Number
+        and then A.Position_Key = B.Position_Key;
+   end Equal_Position_Structural;
+
+   function Is_Valid_Position
+     (Position : Position_Type;
+      Deep     : Boolean := False) return Boolean
+   is
+      WK_Sq    : Integer := 0;
+      BK_Sq    : Integer := 0;
+      WK_Cnt   : Natural := 0;
+      BK_Cnt   : Natural := 0;
+      WP_Cnt   : Natural := 0;
+      BP_Cnt   : Natural := 0;
+      W_Cnt    : Natural := 0;
+      B_Cnt    : Natural := 0;
+      P, R     : Integer;
+   begin
+      if not Position.En_Passant_Sq'Valid
+        or else not Position.Half_Move_Clock'Valid
+      then
+         return False;
+      end if;
+
+      for Sq in 1 .. 64 loop
+         P := Position.Board (Sq);
+         if not Move_Validation.Is_Valid_Piece_Code (P) then
+            return False;
+         end if;
+         if P > 0 then
+            W_Cnt := W_Cnt + 1;
+            if P = 999 then
+               WK_Cnt := WK_Cnt + 1;
+               WK_Sq  := Sq;
+            elsif P = 1 then
+               WP_Cnt := WP_Cnt + 1;
+               if Deep then
+                  R := Move_Validation.Rank_Of (Sq);
+                  if R = 1 or else R = 8 then
+                     return False;
+                  end if;
+               end if;
+            end if;
+         elsif P < 0 then
+            B_Cnt := B_Cnt + 1;
+            if P = -999 then
+               BK_Cnt := BK_Cnt + 1;
+               BK_Sq  := Sq;
+            elsif P = -1 then
+               BP_Cnt := BP_Cnt + 1;
+               if Deep then
+                  R := Move_Validation.Rank_Of (Sq);
+                  if R = 1 or else R = 8 then
+                     return False;
+                  end if;
+               end if;
+            end if;
+         end if;
+      end loop;
+
+      if WK_Cnt /= 1 or else BK_Cnt /= 1 then
+         return False;
+      end if;
+
+      if not Deep then
+         return True;
+      end if;
+
+      if WP_Cnt > 8 or else BP_Cnt > 8 or else W_Cnt > 16 or else B_Cnt > 16 then
+         return False;
+      end if;
+
+      if Position.White_Castling_K
+        and then (Position.Board (5) /= 999 or else Position.Board (8) /= 7)
+      then
+         return False;
+      end if;
+      if Position.White_Castling_Q
+        and then (Position.Board (5) /= 999 or else Position.Board (1) /= 7)
+      then
+         return False;
+      end if;
+      if Position.Black_Castling_K
+        and then (Position.Board (61) /= -999 or else Position.Board (64) /= -7)
+      then
+         return False;
+      end if;
+      if Position.Black_Castling_Q
+        and then (Position.Board (61) /= -999 or else Position.Board (57) /= -7)
+      then
+         return False;
+      end if;
+
+      if Position.En_Passant_Sq /= 0 then
+         declare
+            EPR : constant Integer := Move_Validation.Rank_Of (Position.En_Passant_Sq);
+         begin
+            if Position.White_To_Move then
+               if EPR /= 6
+                 or else Position.Board (Position.En_Passant_Sq) /= 0
+                 or else Position.Board (Position.En_Passant_Sq + 8) /= 0
+                 or else Position.Board (Position.En_Passant_Sq - 8) /= -1
+               then
+                  return False;
+               end if;
+            else
+               if EPR /= 3
+                 or else Position.Board (Position.En_Passant_Sq) /= 0
+                 or else Position.Board (Position.En_Passant_Sq - 8) /= 0
+                 or else Position.Board (Position.En_Passant_Sq + 8) /= 1
+               then
+                  return False;
+               end if;
+            end if;
+         end;
+      end if;
+
+      --  Verify non-active king is not left in check and Zobrist key matches
+      --  without mutating Position or leaving global Tabuleiro altered.
+      declare
+         Saved_Bd     : constant Pvalidade.Board_Array := Pvalidade.Tabuleiro;
+         Saved_WK     : constant Boolean := Move_Validation.White_Castling_K;
+         Saved_WQ     : constant Boolean := Move_Validation.White_Castling_Q;
+         Saved_BK     : constant Boolean := Move_Validation.Black_Castling_K;
+         Saved_BQ     : constant Boolean := Move_Validation.Black_Castling_Q;
+         Saved_EP     : constant Integer := Move_Validation.En_Passant_Sq;
+         Opp_K        : constant Integer := (if Position.White_To_Move then BK_Sq else WK_Sq);
+         Opp_In_Check : Boolean;
+         Recomputed   : Hash_Key;
+      begin
+         Pvalidade.Tabuleiro              := Position.Board;
+         Move_Validation.White_Castling_K := Position.White_Castling_K;
+         Move_Validation.White_Castling_Q := Position.White_Castling_Q;
+         Move_Validation.Black_Castling_K := Position.Black_Castling_K;
+         Move_Validation.Black_Castling_Q := Position.Black_Castling_Q;
+         Move_Validation.En_Passant_Sq    := Position.En_Passant_Sq;
+
+         begin
+            Opp_In_Check := Move_Validation.Is_Square_Attacked
+              (Opp_K, By_White => Position.White_To_Move);
+            Recomputed := Root_Position_Key (Position.White_To_Move);
+         exception
+            when others =>
+               Pvalidade.Tabuleiro              := Saved_Bd;
+               Move_Validation.White_Castling_K := Saved_WK;
+               Move_Validation.White_Castling_Q := Saved_WQ;
+               Move_Validation.Black_Castling_K := Saved_BK;
+               Move_Validation.Black_Castling_Q := Saved_BQ;
+               Move_Validation.En_Passant_Sq    := Saved_EP;
+               return False;
+         end;
+
+         Pvalidade.Tabuleiro              := Saved_Bd;
+         Move_Validation.White_Castling_K := Saved_WK;
+         Move_Validation.White_Castling_Q := Saved_WQ;
+         Move_Validation.Black_Castling_K := Saved_BK;
+         Move_Validation.Black_Castling_Q := Saved_BQ;
+         Move_Validation.En_Passant_Sq    := Saved_EP;
+
+         if Opp_In_Check then
+            return False;
+         end if;
+         if Position.Position_Key /= 0 and then Recomputed /= Position.Position_Key then
+            return False;
+         end if;
+      end;
+
+      return True;
+   end Is_Valid_Position;
 
    function Repetition_Count_After
      (White_To_Move : Boolean;
@@ -234,7 +617,8 @@ package body Search_Integration is
          Is_Castle : constant Boolean :=
            abs Moved_Piece = 999 and then abs (TF - FF) = 2;
          Is_EP     : constant Boolean :=
-           Is_Pawn and then To_Sq = Saved_Ep and then Saved_Ep /= 0;
+           Is_Pawn and then Saved_Ep /= 0 and then To_Sq = Saved_Ep
+           and then Pvalidade.Tabuleiro (To_Sq) = 0 and then TF /= FF;
       begin
          if Is_EP then
             Pvalidade.Tabuleiro (Move_Validation.Square_Of (FR, TF)) := 0;
@@ -261,7 +645,7 @@ package body Search_Integration is
             Move_Validation.En_Passant_Sq := 0;
          end if;
 
-         New_Key := BCH_Hash.Compute_Hash
+         New_Key := Hash.Compute_Hash
            (White_To_Move   => not White_To_Move,
             Ep_Square       => Hash_Ep_For_Repetition
                                  (not White_To_Move, Move_Validation.En_Passant_Sq),
@@ -592,22 +976,49 @@ package body Search_Integration is
    --  FEN parsing
    ------------------------------------------------------------------
 
+   function Try_Parse_FEN_Counter
+     (S     : String;
+      Value : out Natural) return Boolean
+   is
+      Acc   : Long_Long_Integer := 0;
+      Limit : constant Long_Long_Integer := Long_Long_Integer (Natural'Last);
+   begin
+      Value := 0;
+      if S'Length = 0 then
+         return False;
+      end if;
+      for Ch of S loop
+         if Ch not in '0' .. '9' then
+            return False;
+         end if;
+         Acc := Acc * 10 + Long_Long_Integer (Character'Pos (Ch) - Character'Pos ('0'));
+         if Acc > Limit then
+            return False;
+         end if;
+      end loop;
+      Value := Natural (Acc);
+      return True;
+   end Try_Parse_FEN_Counter;
+
    function Try_Parse_FEN
      (FEN                     : String;
       White_To_Move           : in out Boolean;
       Check_Opponent_In_Check : Boolean := True) return Boolean is
-      Rank       : Integer := 8;
-      File       : Integer := 1;
-      Idx        : Integer := FEN'First;
-      Ch         : Character;
-      Piece_Code : Integer;
-      Half_Move  : Integer := 0;
+      Rank        : Integer := 8;
+      File        : Integer := 1;
+      Idx         : Integer := FEN'First;
+      Ch          : Character;
+      Piece_Code  : Integer;
+      Half_Move   : Natural := 0;
+      Full_Move   : Natural := 1;
       WK, WQ, BK, BQ : Boolean := False;
-      EP_Sq      : Integer := 0;
+      EP_Sq       : Integer := 0;
       Local_White : Boolean := True;
       Board       : Pvalidade.Board_Array := [others => 0];
       White_Kings : Natural := 0;
       Black_Kings : Natural := 0;
+      WK_Sq       : Integer := 0;
+      BK_Sq       : Integer := 0;
 
       function Piece_Of (C : Character) return Integer is
       begin
@@ -657,12 +1068,21 @@ package body Search_Integration is
             if Piece_Code = 0 or else File > 8 then
                return False;
             end if;
-            if Piece_Code = 999 then
-               White_Kings := White_Kings + 1;
-            elsif Piece_Code = -999 then
-               Black_Kings := Black_Kings + 1;
+            if abs Piece_Code = 1 and then (Rank = 1 or else Rank = 8) then
+               return False;
             end if;
-            Board (Move_Validation.Square_Of (Rank, File)) := Piece_Code;
+            declare
+               Sq : constant Integer := Move_Validation.Square_Of (Rank, File);
+            begin
+               if Piece_Code = 999 then
+                  White_Kings := White_Kings + 1;
+                  WK_Sq := Sq;
+               elsif Piece_Code = -999 then
+                  Black_Kings := Black_Kings + 1;
+                  BK_Sq := Sq;
+               end if;
+               Board (Sq) := Piece_Code;
+            end;
             File := File + 1;
          end if;
          Idx := Idx + 1;
@@ -671,6 +1091,11 @@ package body Search_Integration is
          return False;
       end if;
       if White_Kings /= 1 or else Black_Kings /= 1 then
+         return False;
+      end if;
+      if abs (Move_Validation.Rank_Of (WK_Sq) - Move_Validation.Rank_Of (BK_Sq)) <= 1
+        and then abs (Move_Validation.File_Of (WK_Sq) - Move_Validation.File_Of (BK_Sq)) <= 1
+      then
          return False;
       end if;
       Idx := Idx + 1;
@@ -692,7 +1117,7 @@ package body Search_Integration is
       Idx := Idx + 1;
 
       --  Field 3: castling availability.
-      if Idx > FEN'Last then
+      if Idx > FEN'Last or else FEN (Idx) = ' ' then
          return False;
       elsif FEN (Idx) = '-' then
          Idx := Idx + 1;
@@ -735,7 +1160,7 @@ package body Search_Integration is
       end if;
       Idx := Idx + 1;
 
-      --  Field 5: halfmove clock.
+      --  Field 5: halfmove clock (strict digits, no underscores/signs).
       if Idx > FEN'Last or else FEN (Idx) not in '0' .. '9' then
          return False;
       end if;
@@ -743,39 +1168,30 @@ package body Search_Integration is
          Start : constant Integer := Idx;
       begin
          Skip_Field;
-         begin
-            Half_Move := Integer'Value (FEN (Start .. Idx - 1));
-         exception
-            when others => return False;
-         end;
+         if not Try_Parse_FEN_Counter (FEN (Start .. Idx - 1), Half_Move) then
+            return False;
+         end if;
       end;
-      if Half_Move < 0 then
-         return False;
-      end if;
       if Idx > FEN'Last or else FEN (Idx) /= ' ' then
          return False;
       end if;
       Idx := Idx + 1;
 
-      --  Field 6: full-move number must be syntactically valid, even though
-      --  it does not affect engine behaviour.
+      --  Field 6: full-move number (strict positive digits, no underscores/signs).
       if Idx > FEN'Last or else FEN (Idx) not in '0' .. '9' then
          return False;
       end if;
       declare
          Start : constant Integer := Idx;
-         Full_Move : Integer;
       begin
          Skip_Field;
          if Idx <= FEN'Last then
             return False;
          end if;
-         begin
-            Full_Move := Integer'Value (FEN (Start .. Idx - 1));
-         exception
-            when others => return False;
-         end;
-         if Full_Move <= 0 then
+         if not Try_Parse_FEN_Counter (FEN (Start .. Idx - 1), Full_Move) then
+            return False;
+         end if;
+         if Full_Move = 0 then
             return False;
          end if;
       end;
@@ -799,11 +1215,12 @@ package body Search_Integration is
       pprechess2.Invalidate_Cascade_Cache;
       History_Count := 0;
       Side_To_Move_White := Local_White;
+      Current_Full_Move_Number := Full_Move;
       Move_Validation.Reset_State;
       Move_Validation.Set_Castling_Rights (WK, WQ, BK, BQ);
       Move_Validation.En_Passant_Sq := EP_Sq;
       Push_State
-        (H => BCH_Hash.Compute_Hash
+        (H => Hash.Compute_Hash
                (White_To_Move   => Local_White,
                 Ep_Square       => Hash_Ep_For_Repetition
                                      (Local_White, EP_Sq),
@@ -919,7 +1336,8 @@ package body Search_Integration is
                return;
             end if;
             declare
-               Prom_Char : constant Character := Move_Str (Move_Str'First + 4);
+               Prom_Char : constant Character :=
+                 Ada.Characters.Handling.To_Lower (Move_Str (Move_Str'First + 4));
             begin
                if Prom_Char /= 'q' and then Prom_Char /= 'r'
                  and then Prom_Char /= 'b' and then Prom_Char /= 'n'
@@ -959,7 +1377,8 @@ package body Search_Integration is
          --  and rejects stray suffixes on non-promotion moves.
          if Move_Str'Length = 5 and then Is_Promotion then
             declare
-               Prom_Char : constant Character := Move_Str (Move_Str'First + 4);
+               Prom_Char : constant Character :=
+                 Ada.Characters.Handling.To_Lower (Move_Str (Move_Str'First + 4));
                Sign : constant Integer :=
                  (if Expected_White_To_Move then 1 else -1);
             begin
@@ -1009,16 +1428,24 @@ package body Search_Integration is
 
          if Is_Pawn or else Was_Capture then
             New_Half_Move := 0;
-         else
+         elsif Fifty_Move_Counter < Integer'Last then
             New_Half_Move := Fifty_Move_Counter + 1;
+         else
+            New_Half_Move := Fifty_Move_Counter;
          end if;
 
          Applied := True;
          Side_To_Move_White := not Expected_White_To_Move;
+         if not Expected_White_To_Move
+           and then Current_Full_Move_Number < Positive'Last
+         then
+            Current_Full_Move_Number := Current_Full_Move_Number + 1;
+         end if;
+         pragma Assert (Move_Validation.Is_Valid_Board_State (Deep => False));
          --  Board changed: the cascade's cached 64x64 move geometry is stale.
          pprechess2.Invalidate_Cascade_Cache;
          Push_State
-           (H => BCH_Hash.Compute_Hash
+           (H => Hash.Compute_Hash
                   (White_To_Move   => not Expected_White_To_Move,
                    Ep_Square       => Hash_Ep_For_Repetition
                                         (not Expected_White_To_Move,
@@ -1133,9 +1560,13 @@ package body Search_Integration is
          --  Phase 6: Contempt-aware draw handling (default 0)
          --  The contempt value is configurable but defaults to 0 so
          --  existing behavior is numerically unchanged and tunable.
-         return Config.Contempt_Cp;
+         return Integer'Max
+           (-(Mate_Threshold - 100),
+            Integer'Min (Mate_Threshold - 100, Config.Contempt_Cp));
       end if;
-      return Score + Endgame_Bonus_Cp;
+      return Integer'Max
+        (-(Mate_Threshold - 100),
+         Integer'Min (Mate_Threshold - 100, Score + Endgame_Bonus_Cp));
    end Evaluate;
 
    function Material_Score_Cp return Integer is
@@ -1159,7 +1590,11 @@ package body Search_Integration is
          Moves := (Plies + 1) / 2;
          return Ada.Strings.Fixed.Trim (Integer'Image (Moves), Ada.Strings.Left);
       elsif Score_Cp <= -Mate_Threshold then
-         Plies := Mate_Value - abs (Score_Cp);
+         if Score_Cp = Integer'First then
+            Plies := 1;
+         else
+            Plies := Mate_Value - abs (Score_Cp);
+         end if;
          if Plies < 1 then
             Plies := 1;
          end if;
@@ -1191,6 +1626,7 @@ package body Search_Integration is
       Moved_Piece : Integer;
       Opp_White   : constant Boolean := not White_To_Move;
       Is_Mate     : Boolean := False;
+      FR, TR, FF, TF : Integer;
    begin
       if From_Sq not in 1 .. 64 or else To_Sq not in 1 .. 64 then
          return False;
@@ -1201,9 +1637,20 @@ package body Search_Integration is
          return False;
       end if;
 
-      for Sq in 1 .. 64 loop
-         Saved_Board (Sq) := Pvalidade.Tabuleiro (Sq);
-      end loop;
+      FR := Move_Validation.Rank_Of (From_Sq);
+      TR := Move_Validation.Rank_Of (To_Sq);
+      FF := Move_Validation.File_Of (From_Sq);
+      TF := Move_Validation.File_Of (To_Sq);
+
+      Saved_Board := Pvalidade.Tabuleiro;
+
+      if abs Moved_Piece = 1
+        and then To_Sq = Saved_Ep and then Saved_Ep /= 0
+        and then Pvalidade.Tabuleiro (To_Sq) = 0
+        and then TF /= FF
+      then
+         Pvalidade.Tabuleiro (Move_Validation.Square_Of (FR, TF)) := 0;
+      end if;
 
       Pvalidade.Tabuleiro (From_Sq) := 0;
       if Promo /= 0 then
@@ -1212,19 +1659,17 @@ package body Search_Integration is
          Pvalidade.Tabuleiro (To_Sq) := Moved_Piece;
       end if;
 
-      if abs Moved_Piece = 1 and then To_Sq = Saved_Ep and then Saved_Ep /= 0 then
-         if White_To_Move then
-            Pvalidade.Tabuleiro (To_Sq - 8) := 0;
-         else
-            Pvalidade.Tabuleiro (To_Sq + 8) := 0;
-         end if;
-      end if;
-
-      if abs Moved_Piece = 999 and then abs (From_Sq - To_Sq) = 2 then
-         Move_Validation.Apply_Castle_Rook_Move (White_To_Move, To_Sq > From_Sq);
+      if abs Moved_Piece = 999 and then abs (TF - FF) = 2 then
+         Move_Validation.Apply_Castle_Rook_Move (White_To_Move, TF > FF);
       end if;
 
       Move_Validation.Update_Rights_After_Move (From_Sq, To_Sq, Moved_Piece);
+      if abs Moved_Piece = 1 and then abs (TR - FR) = 2 and then FF = TF then
+         Move_Validation.En_Passant_Sq :=
+           Move_Validation.Square_Of ((FR + TR) / 2, FF);
+      else
+         Move_Validation.En_Passant_Sq := 0;
+      end if;
 
       if Move_Validation.Is_In_Check (White_King => Opp_White) then
          declare
@@ -1237,9 +1682,7 @@ package body Search_Integration is
          end;
       end if;
 
-      for Sq in 1 .. 64 loop
-         Pvalidade.Tabuleiro (Sq) := Saved_Board (Sq);
-      end loop;
+      Pvalidade.Tabuleiro := Saved_Board;
       Move_Validation.White_Castling_K := Saved_WK;
       Move_Validation.White_Castling_Q := Saved_WQ;
       Move_Validation.Black_Castling_K := Saved_BK;
@@ -1249,9 +1692,7 @@ package body Search_Integration is
       return Is_Mate;
    exception
       when others =>
-         for Sq in 1 .. 64 loop
-            Pvalidade.Tabuleiro (Sq) := Saved_Board (Sq);
-         end loop;
+         Pvalidade.Tabuleiro := Saved_Board;
          Move_Validation.White_Castling_K := Saved_WK;
          Move_Validation.White_Castling_Q := Saved_WQ;
          Move_Validation.Black_Castling_K := Saved_BK;
@@ -1259,6 +1700,11 @@ package body Search_Integration is
          Move_Validation.En_Passant_Sq    := Saved_Ep;
          return False;
    end Move_Delivers_Checkmate;
+
+   procedure Put_Line_Sync (Msg : String) is
+   begin
+      UCI_Output.Put_Line_Sync (Msg, Flush_After => True);
+   end Put_Line_Sync;
 
    function Trimmed_Image (N : Long_Long_Integer) return String is
    begin
@@ -1272,7 +1718,7 @@ package body Search_Integration is
 
    procedure Set_PV_Move (Ply : Natural; From_Sq, To_Sq, Promo : Integer) is
    begin
-      if Ply <= Max_PV_Depth then
+      if Ply < Max_PV_Depth then
          PV_Table (Ply, 0) := (From_Sq => From_Sq, To_Sq => To_Sq, Prom => Promo);
          for I in 0 .. PV_Length (Ply + 1) - 1 loop
             if I + 1 <= Max_PV_Depth then
@@ -1296,7 +1742,7 @@ package body Search_Integration is
       else
          Nps := Nodes * 1000;
       end if;
-      Ada.Text_IO.Put_Line
+      UCI_Output.Put_Line_Sync
         ("info depth " & Ada.Strings.Fixed.Trim (Integer'Image (Depth), Ada.Strings.Left)
          & " seldepth " & Ada.Strings.Fixed.Trim (Integer'Image (Seldepth), Ada.Strings.Left)
          & " time " & Trimmed_Image (Elapsed)
@@ -1305,7 +1751,6 @@ package body Search_Integration is
          & " hashfull " & Ada.Strings.Fixed.Trim (Integer'Image (Hash_Pm), Ada.Strings.Left)
          & " " & Score_To_UCI (Score_Cp)
          & " pv " & PV);
-      Ada.Text_IO.Flush (Ada.Text_IO.Standard_Output);
    end Report_PV;
 
    procedure Report_UCI (From_Sq, To_Sq : Integer) is
@@ -1354,26 +1799,12 @@ package body Search_Integration is
 
       declare
          Is_Promotion : constant Boolean :=
-           abs Pvalidade.Tabuleiro (From_Sq) = 1
+           abs Pvalidade.Tabuleiro (Disp_From) = 1
            and then (Move_Validation.Rank_Of (Disp_To) = 1 or else Move_Validation.Rank_Of (Disp_To) = 8);
          Move_Str : constant String := Move_Gen.Move_To_UCI
            ((From => Disp_From, To => Disp_To,
              Promo => (if Is_Promotion then 20 else 0)));
       begin
-         --  depth 3: the main search is still the legacy engine's fixed
-         --  3-ply structure (Segundo_Lance/Terceiro_Lance + Analize1/2/3),
-         --  which chooses the move via the priority cascade in
-         --  pprechess2.adb. seldepth 60: Quarto_Lance through
-         --  Sexagesimo_Lance (plies 4-60) extend a targeted,
-         --  minimax-shaped material-safety check 57 plies past the
-         --  nominal search, alternating opponent reply / computer answer
-         --  down to the ply-60 leaf -- the same way a real engine's
-         --  seldepth exceeds its nominal depth during check/capture
-         --  extensions. It is not a full 60-ply search (no mate/check
-         --  detection past ply 3), so it is reported as seldepth rather
-         --  than claimed as depth 60.
-         --  In-Search TT Caching: store the root candidate before emitting
-         --  the info line so the reported hashfull already includes it.
          declare
             Key : constant TT_Types.Hash_Key :=
               Root_Position_Key (not Report_For_Black);
@@ -1386,14 +1817,13 @@ package body Search_Integration is
                Best  => (From_Sq => Disp_From, To_Sq => Disp_To, Prom => (if Is_Promotion then 20 else 0)));
          end;
 
-         Ada.Text_IO.Put_Line
+         UCI_Output.Put_Line_Sync
            ("info depth 3 seldepth 60 time " & Trimmed_Image (Elapsed)
             & " nodes " & Trimmed_Image (Nodes)
             & " nps " & Trimmed_Image (Nps)
             & " hashfull " & Ada.Strings.Fixed.Trim (Integer'Image (TT_Table.Hash_Full_Permille), Ada.Strings.Left)
             & " " & Score_To_UCI (Score)
             & " pv " & Move_Str);
-         Ada.Text_IO.Flush (Ada.Text_IO.Standard_Output);
       end;
    end Report_UCI;
 
@@ -1402,15 +1832,18 @@ package body Search_Integration is
    ------------------------------------------------------------------
 
    procedure Flip_Board is
-      Temp : array (1 .. 64) of Integer;
+      Sq1, Sq2, Tmp : Integer;
    begin
       --  The color frame changes: cached own/enemy geometry is stale.
       pprechess2.Invalidate_Cascade_Cache;
-      for Sq in 1 .. 64 loop
-         Temp (Sq) := -Pvalidade.Tabuleiro (Move_Validation.Mirror_Square (Sq));
-      end loop;
-      for Sq in 1 .. 64 loop
-         Pvalidade.Tabuleiro (Sq) := Temp (Sq);
+      for R in 1 .. 4 loop
+         for F in 1 .. 8 loop
+            Sq1 := (R - 1) * 8 + F;
+            Sq2 := (8 - R) * 8 + F;
+            Tmp := -Pvalidade.Tabuleiro (Sq1);
+            Pvalidade.Tabuleiro (Sq1) := -Pvalidade.Tabuleiro (Sq2);
+            Pvalidade.Tabuleiro (Sq2) := Tmp;
+         end loop;
       end loop;
    end Flip_Board;
 
@@ -2012,8 +2445,12 @@ package body Search_Integration is
    function Is_Castling_Into_Open_File
      (White_To_Move : Boolean; F, T : Integer) return Boolean
    is
-      Piece : constant Integer := Pvalidade.Tabuleiro (F);
+      Piece : Integer;
    begin
+      if F not in 1 .. 64 or else T not in 1 .. 64 then
+         return False;
+      end if;
+      Piece := Pvalidade.Tabuleiro (F);
       if abs Piece = 999 and then abs (T - F) = 2 then
          if Move_Validation.File_Of (T) = 7 then
             declare
@@ -2253,8 +2690,12 @@ package body Search_Integration is
             Captured_Value_0 := Captured_Value_0 + (900 - 100);
          end if;
 
-         --  Apply root capture
+         --  Apply root capture and verify king legality (pinned capturers & illegal king captures -> 0)
          Apply_Trial (From_Sq, To_Sq, Saved_Target, Promote_To => 20);
+         if Move_Validation.Is_In_Check (White_Captures) then
+            Undo_Trial (From_Sq, To_Sq, Cap, Saved_Target);
+            return 0;
+         end if;
       end if;
 
       --  S-G9-2 (C3): Recursive exchange sequence, every attacker per ply
@@ -2289,12 +2730,17 @@ package body Search_Integration is
       To_Sq         : Integer) return Boolean
    is
       Own_Sign   : constant Integer := (if White_To_Move then 1 else -1);
-      Cap_P      : constant Integer := Pvalidade.Tabuleiro (From_Sq);
-      Vic_P      : constant Integer := Pvalidade.Tabuleiro (To_Sq);
+      Cap_P      : Integer;
+      Vic_P      : Integer;
       FF         : Integer;
       TF         : Integer;
       Opp_D_Sq   : Integer;
    begin
+      if From_Sq not in 1 .. 64 or else To_Sq not in 1 .. 64 then
+         return False;
+      end if;
+      Cap_P := Pvalidade.Tabuleiro (From_Sq);
+      Vic_P := Pvalidade.Tabuleiro (To_Sq);
       if abs Cap_P /= 1 or else abs Vic_P /= 1 then
          return False;
       end if;
@@ -8861,15 +9307,19 @@ package body Search_Integration is
             if Pvalidade.Tabuleiro (F) * Own_Sign > 0
               and then Pvalidade.Validade (F, Pin_Sq)
             then
-               Apply_Trial (F, Pin_Sq, Saved_T);
-               Legal := not Move_Validation.Is_In_Check (White_To_Move);
-               Undo_Trial (F, Pin_Sq, Pvalidade.Tabuleiro (F), Saved_T);
-               if Legal then
-                  Found   := True;
-                  From_Sq := F;
-                  To_Sq   := Pin_Sq;
-                  return;
-               end if;
+               declare
+                  Orig_F : constant Integer := Pvalidade.Tabuleiro (F);
+               begin
+                  Apply_Trial (F, Pin_Sq, Saved_T);
+                  Legal := not Move_Validation.Is_In_Check (White_To_Move);
+                  Undo_Trial (F, Pin_Sq, Orig_F, Saved_T);
+                  if Legal then
+                     Found   := True;
+                     From_Sq := F;
+                     To_Sq   := Pin_Sq;
+                     return;
+                  end if;
+               end;
             end if;
          end loop;
       elsif Pvalidade.Validade (Knight_Sq, Target_N_Sq) then
@@ -9429,10 +9879,14 @@ package body Search_Integration is
    function Is_Square_Attacked_By_Pawn
      (Defender_White : Boolean; Sq : Integer) return Boolean
    is
-      R : constant Integer := Move_Validation.Rank_Of (Sq);
-      F : constant Integer := Move_Validation.File_Of (Sq);
+      R, F : Integer;
       Enemy_Pawn : constant Integer := (if Defender_White then -1 else 1);
    begin
+      if Sq not in 1 .. 64 then
+         return False;
+      end if;
+      R := Move_Validation.Rank_Of (Sq);
+      F := Move_Validation.File_Of (Sq);
       if Defender_White then
          if R < 8 then
             if F > 1 and then Pvalidade.Tabuleiro (Move_Validation.Square_Of (R + 1, F - 1)) = Enemy_Pawn then
@@ -11016,15 +11470,17 @@ package body Search_Integration is
    begin
       if Trace_Root_Decisions then
          if From_Sq in 1 .. 64 and then To_Sq in 1 .. 64 then
-            Ada.Text_IO.Put_Line
+            UCI_Output.Put_Line_Sync
               ("info string [root-trace] stage=" & Stage_Name
                & " move=" & Move_Str
-               & (if Reason'Length > 0 then " reason=" & Reason else ""));
+               & (if Reason'Length > 0 then " reason=" & Reason else ""),
+               Flush_After => True);
          else
-            Ada.Text_IO.Put_Line
+            UCI_Output.Put_Line_Sync
               ("info string [root-trace] stage=" & Stage_Name
                & " (no move)"
-               & (if Reason'Length > 0 then " reason=" & Reason else ""));
+               & (if Reason'Length > 0 then " reason=" & Reason else ""),
+               Flush_After => True);
          end if;
       end if;
    end Trace_Decision;

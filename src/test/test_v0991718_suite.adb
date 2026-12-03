@@ -68,8 +68,9 @@ begin
    declare
       Budget : constant Integer := Time_Management.Allocated_Ms;
    begin
-      -- Expected 600,000 / 40 = 15,000 ms minus dynamic overhead (600,000 / 50 = 12,000 ms) = 3,000 ms
-      Check ("Tournament 40/600s allocates between 2s and 5s", Budget in 2_000 .. 5_000);
+      --  Under v0.9.9.17.36 (0.5% reserve + 30ms overhead + Horizon = MTG + 7):
+      --  Usable ~ 596,970 ms, Base ~ 12,701 ms, Hard ~ 19,051 ms.
+      Check ("Tournament 40/600s allocates between 10s and 25s", Budget in 10_000 .. 25_000);
       Check ("Current control is Tournament", Time_Management.Current_Control = Time_Management.Tournament);
    end;
 

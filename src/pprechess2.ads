@@ -161,7 +161,7 @@ package pprechess2 is
    Raiz_Ja_Ameacado      : array (1 .. 64) of Boolean;
 
    --  Root move veto matrix: populated when short forced mates are detected
-   Jogada_Vetada         : array (1 .. 64, 1 .. 64) of Boolean := (others => (others => False));
+   Jogada_Vetada         : array (1 .. 64, 1 .. 64) of Boolean := [others => [others => False]];
 
    --  Resulting chosen move indices (CC -> DD)
    cc, dd                : Integer := 1;
@@ -204,7 +204,8 @@ package pprechess2 is
    --  Returns the tapered piece-square score for `Piece` at `Sq`
    --  using the current root game phase. White-relative: positive for White pieces,
    --  negative for Black pieces. This is the main entry point for unified evaluation.
-   function Positional_Score (Piece : Piece_Code; Sq : Square_Index) return Integer;
+   function Positional_Score (Piece : Piece_Code; Sq : Square_Index) return Integer
+     with Inline;
 
    --  Whole-board tapered PST sum. White_Relative = True returns the sum
    --  from White's perspective (own pieces +, enemy -), phase-blended via
@@ -218,7 +219,9 @@ package pprechess2 is
    ----------------------------------------------------------------------------
    --  Returns centipawn material value for a piece type.
    --  P=100, N=320, B=330, R=500, Q=900. King returns 0.
-   function Material_Value (Piece : Piece_Code) return Integer;
+   function Material_Value (Piece : Piece_Code) return Integer
+     with Inline,
+          Post => Material_Value'Result in 0 | 100 | 320 | 330 | 500 | 900;
 
    --  Executes the full 3-ply qualitative cascade + 32-ply material verification.
    --  Stores the optimal move in global variables `(cc, dd)`.

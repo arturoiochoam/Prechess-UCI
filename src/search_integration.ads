@@ -13,7 +13,7 @@
 --  triangular PV tracking, Static Exchange Evaluation (SEE), tactical root repair
 --  stages (Stages 1..5), and coordinate mirroring.
 --
---  ROOT ARBITRATION STAGES (in `Prechess_UCI.Select_Root_Move`):
+--  ROOT ARBITRATION STAGES (in `Prechess_UCI.Compute_Best_Move`):
 --  - Stage 1:  En-Passant root override.
 --  - Stage 1a: Tactical trap responses & pawn recapture resolutions.
 --  - Stage 2:  Static Exchange Evaluation (SEE > 0) winning capture overrides.
@@ -32,6 +32,7 @@
 
 with TT_Types; use TT_Types;
 with pprechess2;
+with Pvalidade;
 
 package Search_Integration is
 
@@ -65,9 +66,42 @@ package Search_Integration is
 
    procedure Clear_PV;
    procedure Set_PV_Move (Ply : Natural; From_Sq, To_Sq, Promo : Integer);
+   procedure Put_Line_Sync (Msg : String);
    procedure Report_PV (Depth, Seldepth, Score_Cp : Integer; PV : String;
                         Hashfull : Integer := -1);
    --  Hashfull < 0 falls back to TT_Table.Hash_Full_Permille.
+
+   ----------------------------------------------------------------------------
+   --  NON-AUTHORITATIVE POSITION SNAPSHOT, SERIALIZATION & VALIDATOR
+   ----------------------------------------------------------------------------
+   --  Preserves the global 1D mailbox board (`Pvalidade.Tabuleiro`) and state
+   --  variables without changing engine representation; enables round-trip
+   --  serialization, rollback, and Fast/Deep invariant validation.
+   type Position_Type is record
+      Board            : Pvalidade.Board_Array := [others => 0];
+      White_To_Move    : Boolean := True;
+      White_Castling_K : Boolean := False;
+      White_Castling_Q : Boolean := False;
+      Black_Castling_K : Boolean := False;
+      Black_Castling_Q : Boolean := False;
+      En_Passant_Sq    : Integer range 0 .. 64 := 0;
+      Half_Move_Clock  : Natural := 0;
+      Full_Move_Number : Positive := 1;
+      Position_Key     : TT_Types.Hash_Key := 0;
+   end record;
+
+   function Capture_Position (White_To_Move : Boolean) return Position_Type;
+   procedure Restore_Position (Pos : Position_Type);
+   function Serialize_FEN (Pos : Position_Type) return String;
+   function Deserialize_FEN
+     (FEN                     : String;
+      Pos                     : out Position_Type;
+      Check_Opponent_In_Check : Boolean := True) return Boolean;
+   function Is_Valid_Position
+     (Position : Position_Type;
+      Deep     : Boolean := False) return Boolean;
+   function Equal_Position_Semantic (A, B : Position_Type) return Boolean;
+   function Equal_Position_Structural (A, B : Position_Type) return Boolean;
 
    ----------------------------------------------------------------------------
    --  GAME LIFECYCLE & DRAW RECOGNITION
@@ -175,8 +209,7 @@ package Search_Integration is
       From_Sq       : out Integer;
       To_Sq         : out Integer);
 
-   --  L2: A new caller must perform the same legality check the exchange
-   --  plies do (e.g. Validade), or a pinned first capture scores as a win.
+   --  Verifies ply-0 legality (pins & King checks) matching EP and plies 1..6.
    function See_Gain
      (White_Captures : Boolean;
       From_Sq        : Integer;
@@ -186,7 +219,8 @@ package Search_Integration is
    function Recapture_Preference
      (White_To_Move : Boolean; F, T : Integer) return Integer;
 
-   function Raw_Piece_Value_Cp (Code : Integer) return Integer;
+   function Raw_Piece_Value_Cp (Code : Integer) return Integer
+     with Post => Raw_Piece_Value_Cp'Result >= 0;
 
    function Max_Opponent_See
      (White_To_Move : Boolean;
@@ -651,7 +685,8 @@ package Search_Integration is
    --  (see Score_To_UCI). Caller is responsible for side-to-move negation.
    Mate_Value     : constant := 32000;
    Mate_Threshold : constant := 31000;   -- scores at/above are "mate in N"
-   function Evaluate return Integer;
+   function Evaluate return Integer
+     with Post => Evaluate'Result in -(Mate_Threshold - 1) .. (Mate_Threshold - 1);
 
    --  UCI score formatting: produces "score mate N" or "score cp N".
    function Signed_Mate_Plies_To_Moves (Score_Cp : Integer) return String;
@@ -666,7 +701,8 @@ package Search_Integration is
    function Has_Any_Legal_Move (Defender_White : Boolean) return Boolean;
 
    --  Legacy shim; kept so existing callers compile unchanged.
-   function Material_Score_Cp return Integer;
+   function Material_Score_Cp return Integer
+     with Post => Material_Score_Cp'Result in -(Mate_Threshold - 1) .. (Mate_Threshold - 1);
    function Endgame_Bonus_Cp return Integer;
    function Endgame_Is_Draw return Boolean;
    function King_Escape_Count (Defender_White : Boolean) return Integer;
@@ -701,8 +737,8 @@ package Search_Integration is
      (White_To_Move : Boolean;
       List          : out Root_Candidate_List);
 
-   --  UCI option Trace_Root_Decisions (default False).
-   Trace_Root_Decisions : Boolean := False;
+   --  UCI option Trace_Root_Decisions (default False); atomic for cross-task visibility.
+   Trace_Root_Decisions : Boolean := False with Atomic, Volatile;
 
    --  Emits info string trace if Trace_Root_Decisions is True.
    procedure Trace_Decision

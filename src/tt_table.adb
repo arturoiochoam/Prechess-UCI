@@ -8,7 +8,7 @@
 --  Date:          2026
 -------------------------------------------------------------------------------
 
-with Ada.Text_IO;
+with UCI_Output;
 with Ada.Unchecked_Deallocation;
 
 package body TT_Table is
@@ -72,16 +72,23 @@ package body TT_Table is
    --  2. On equal effective depth, older generation is evicted first.
    ----------------------------------------------------------------------------
    function Effective_Depth (E : TT_Entry) return Integer is
-      Gen_Diff : constant Integer :=
+      Gen_Diff : constant Long_Long_Integer :=
         (if Generation_Now >= E.Generation then
-            Generation_Now - E.Generation
+            Long_Long_Integer (Generation_Now - E.Generation)
          else
             0);
+      Eff_64 : Long_Long_Integer;
    begin
       if not E.Occupied then
          return -1_000_000;
       end if;
-      return E.Depth - 4 * Gen_Diff;
+      Eff_64 := Long_Long_Integer (E.Depth) - 4 * Gen_Diff;
+      if Eff_64 < Long_Long_Integer (Integer'First) then
+         return Integer'First;
+      elsif Eff_64 > Long_Long_Integer (Integer'Last) then
+         return Integer'Last;
+      end if;
+      return Integer (Eff_64);
    end Effective_Depth;
 
    function Is_Worse_Victim (Candidate, Current : TT_Entry) return Boolean is
@@ -178,14 +185,19 @@ package body TT_Table is
          Table := new TT_Array (0 .. Slots - 1);
       exception
          when Storage_Error =>
-            Ada.Text_IO.Put_Line
+            UCI_Output.Put_Line_Sync
               ("info string TT_Table allocation failed for" &
-               Positive'Image (Clamped) & " MB (out of memory)");
-            Table           := null;
-            Allocated_Slots := 0;
-            Num_Clusters    := 0;
-            Cluster_Mask    := 0;
-            Size_MB_Now     := 0;
+               Positive'Image (Clamped) & " MB (out of memory); falling back to" &
+               Integer'Image (Min_Size_MB) & " MB");
+            Table                   := null;
+            Allocated_Slots         := 0;
+            Active_Generation_Slots := 0;
+            Num_Clusters            := 0;
+            Cluster_Mask            := 0;
+            Size_MB_Now             := 0;
+            if Clamped > Min_Size_MB then
+               Allocate (Min_Size_MB);
+            end if;
             return;
       end;
 
@@ -253,42 +265,43 @@ package body TT_Table is
          Best       => Best,
          Generation => Generation_Now);
 
-      --  Phase 1: Exact Key Refresh (Hit within cluster). Do not clobber a
-      --  deeper current-generation proof with a shallower re-store; a stale
-      --  generation may always be refreshed.
-      for B in 0 .. Bucket_Count - 1 loop
-         Slot := Base + Hash_Key (B);
-         if Table (Slot).Occupied and then Table (Slot).Key = Key then
-            if New_Ent.Depth >= Table (Slot).Depth
-              or else Table (Slot).Generation /= Generation_Now
-            then
-               if Table (Slot).Generation /= Generation_Now then
-                  Active_Generation_Slots := Active_Generation_Slots + 1;
+      --  Single pass over the 4-bucket cluster: preserve exact priority of
+      --  (1) same-key refresh, (2) first empty slot, (3) worst victim eviction.
+      declare
+         Empty_Slot : Hash_Key := 0;
+         Has_Empty  : Boolean  := False;
+      begin
+         Victim := Base;
+         for B in 0 .. Bucket_Count - 1 loop
+            Slot := Base + Hash_Key (B);
+            if Table (Slot).Occupied then
+               if Table (Slot).Key = Key then
+                  if New_Ent.Depth >= Table (Slot).Depth
+                    or else Table (Slot).Generation /= Generation_Now
+                  then
+                     if Table (Slot).Generation /= Generation_Now then
+                        Active_Generation_Slots := Active_Generation_Slots + 1;
+                     end if;
+                     Table (Slot) := New_Ent;
+                  end if;
+                  return;
+               elsif B > 0 and then Is_Worse_Victim (Table (Slot), Table (Victim)) then
+                  Victim := Slot;
                end if;
-               Table (Slot) := New_Ent;
+            elsif not Has_Empty then
+               Empty_Slot := Slot;
+               Has_Empty  := True;
+               Victim     := Slot;
             end if;
-            return;
-         end if;
-      end loop;
+         end loop;
 
-      --  Phase 2: Empty Slot Utilization
-      for B in 0 .. Bucket_Count - 1 loop
-         Slot := Base + Hash_Key (B);
-         if not Table (Slot).Occupied then
+         if Has_Empty then
             Active_Generation_Slots := Active_Generation_Slots + 1;
-            Table (Slot) := New_Ent;
+            Table (Empty_Slot) := New_Ent;
             return;
          end if;
-      end loop;
+      end;
 
-      --  Phase 3: Victim Selection (Shallower Depth / Older Generation)
-      Victim := Base;
-      for B in 1 .. Bucket_Count - 1 loop
-         Slot := Base + Hash_Key (B);
-         if Is_Worse_Victim (Table (Slot), Table (Victim)) then
-            Victim := Slot;
-         end if;
-      end loop;
       if Table (Victim).Generation /= Generation_Now then
          Active_Generation_Slots := Active_Generation_Slots + 1;
       end if;

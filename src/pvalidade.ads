@@ -33,13 +33,16 @@ package Pvalidade is
    subtype Square is Integer range 1 .. 64;
    type Board_Array is array (Square) of Integer;
 
+   function Is_Valid_Piece (Code : Integer) return Boolean
+     with Inline;
+
    ----------------------------------------------------------------------------
    --  PRIMARY GLOBAL BOARD STATE
    ----------------------------------------------------------------------------
    --  Global mailbox array referenced directly by all legacy search cascades,
    --  trial move simulators, and UCI position synchronizers.
    ----------------------------------------------------------------------------
-   Tabuleiro : Board_Array;
+   Tabuleiro : Board_Array := [others => 0];
 
    ----------------------------------------------------------------------------
    --  GEOMETRIC MOVEMENT ORACLE

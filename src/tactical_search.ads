@@ -26,6 +26,10 @@ package Tactical_Search is
    Veto_Margin_Cp : constant := 25;   --  Step 4 sweep winner (was 100)
    Max_Ply        : constant := 64;
 
+   subtype Depth_Type is Integer range 0 .. Max_Ply;
+   subtype Ply_Type   is Natural range 0 .. Max_Ply;
+   type Node_Kind     is (Root_Node, PV_Node, Non_PV_Node);
+
    type PV_Array is array (1 .. Max_Ply) of Move_Gen.Move_Rec;
 
    Empty_Move_List : constant Move_Gen.Move_List :=
@@ -40,13 +44,14 @@ package Tactical_Search is
       Best_Score   : Integer := 0;      --  score of the move returned
       Best         : Move_Gen.Move_Rec := (0, 0, 0);
       Replaced     : Boolean := False;  --  Best /= cascade move
-      PV           : PV_Array;
+      PV           : PV_Array := [others => (0, 0, 0)];
       PV_Len       : Natural := 0;
    end record;
 
    --  Static evaluation, White-relative centipawns (material, pawn
-   --  advancement, passed pawns, bishop pair).
-   function Evaluate_White return Integer;
+   --  advancement, passed pawns, bishop pair). Bounded strictly inside mate band.
+   function Evaluate_White return Integer
+     with Post => Evaluate_White'Result in -(Mate_Threshold - 1) .. (Mate_Threshold - 1);
 
    --  Perft over the internal fast generator (validated against
    --  Move_Gen.Perft in test_v099177_tactical).

@@ -1,4 +1,5 @@
 with Ada.Text_IO; use Ada.Text_IO;
+with Ada.IO_Exceptions;
 with Ada.Exceptions;
 with Ada.Characters.Handling;
 with Ada.Strings.Fixed;
@@ -11,6 +12,7 @@ with Tactical_Search;
 with TT_Table;
 with TT_Types;
 with Time_Management;
+with UCI_Protocol;
 with Ada.Real_Time; use Ada.Real_Time;
 
 --  UCI front end. Owns protocol parsing and I/O only: board-rule state
@@ -23,7 +25,7 @@ procedure Prechess_UCI is
    --  list (thousands of half-moves). 1024 truncated long lists and the
    --  tail was then misread as a bogus command on the next loop pass.
    --  65_536 covers any legal UCI line (a max-length game is ~35 KB).
-   Line_Max : constant := 65_536;
+   Line_Max : constant := UCI_Protocol.Line_Max;
    Line     : String (1 .. Line_Max);
    Last     : Natural;
 
@@ -73,75 +75,29 @@ procedure Prechess_UCI is
    --  clocks). Effectively "until stop": UCI stop/quit abort through Tick.
    Unbounded_Verify_Budget_Ms : constant := 86_400_000;
 
+   --  Claude review F1: Stage-7 must also run at blitz/bullet budgets.
+   Min_Reserve_Alloc_Ms    : constant := 60;
+   Min_Verify_Remaining_Ms : constant := 10;
+   --  Claude review F2: a trap-stage move is kept against the verifier
+   --  unless the verifier proves it loses at least this much (or mates).
+   Trap_Override_Cp        : constant := 200;
+
    --  0.9.9.17.14: set when Stage-7 verification produced a valid result;
    --  Execute_Search then leaves reporting to Verify's iteration lines and
    --  suppresses the legacy final line and scratch-PV extension.
-   Last_Verify_Used : Boolean := False with Volatile;
+   Last_Verify_Used : Boolean := False with Atomic, Volatile;
 
    --  UCI protocol state for `debug on|off`, `go searchmoves`, and `go mate`.
-   Debug_Mode          : Boolean := False with Volatile;
-   Pending_Searchmoves : Move_Gen.Move_List := Tactical_Search.Empty_Move_List;
-   Pending_Mate_Target : Natural := 0;
+   Debug_Mode                : Boolean := False with Atomic, Volatile;
+   Pending_Searchmoves       : Move_Gen.Move_List := Tactical_Search.Empty_Move_List;
+   Pending_Searchmoves_Empty : Boolean := False;
+   Pending_Mate_Target       : Natural := 0;
 
-   function Is_UCI_Whitespace (C : Character) return Boolean is
-     (C = ' ' or else C = ASCII.HT or else C = ASCII.CR);
-
-   --  Collapse tabs, CRs, and runs of spaces into single spaces, trimmed.
    function Normalize_UCI_Line (S : String) return String is
-      Buf      : String (1 .. S'Length);
-      Len      : Natural := 0;
-      In_Space : Boolean := True;
-   begin
-      for Ch of S loop
-         if Is_UCI_Whitespace (Ch) then
-            if not In_Space then
-               Len := Len + 1;
-               Buf (Len) := ' ';
-               In_Space := True;
-            end if;
-         else
-            Len := Len + 1;
-            Buf (Len) := Ch;
-            In_Space := False;
-         end if;
-      end loop;
-      if Len > 0 and then Buf (Len) = ' ' then
-         Len := Len - 1;
-      end if;
-      return Buf (1 .. Len);
-   end Normalize_UCI_Line;
+     (UCI_Protocol.Normalize_Line (S));
 
-   function Is_Known_Command_Token (Tok : String) return Boolean is
-     (Tok = "uci" or else Tok = "debug" or else Tok = "isready"
-      or else Tok = "setoption" or else Tok = "register"
-      or else Tok = "ucinewgame" or else Tok = "position"
-      or else Tok = "go" or else Tok = "stop" or else Tok = "ponderhit"
-      or else Tok = "quit" or else Tok = "board"
-      or else Tok = "moves" or else Tok = "help");
-
-   --  UCI spec: ignore unknown tokens before a known command (e.g. `joho debug on`).
    function Strip_Unknown_Leading_Tokens (Cmd : String) return String is
-      Pos      : Integer := Cmd'First;
-      End_Tok  : Integer;
-   begin
-      while Pos <= Cmd'Last loop
-         while Pos <= Cmd'Last and then Cmd (Pos) = ' ' loop
-            Pos := Pos + 1;
-         end loop;
-         exit when Pos > Cmd'Last;
-         End_Tok := Ada.Strings.Fixed.Index (Cmd (Pos .. Cmd'Last), " ");
-         if End_Tok = 0 then
-            End_Tok := Cmd'Last;
-         else
-            End_Tok := End_Tok - 1;
-         end if;
-         if Is_Known_Command_Token (Cmd (Pos .. End_Tok)) then
-            return Cmd (Pos .. Cmd'Last);
-         end if;
-         Pos := End_Tok + 2;
-      end loop;
-      return "";
-   end Strip_Unknown_Leading_Tokens;
+     (UCI_Protocol.Strip_Unknown_Leading_Tokens (Cmd));
 
    function In_Pending_Searchmoves (F, T, Promo : Integer) return Boolean is
    begin
@@ -251,11 +207,12 @@ procedure Prechess_UCI is
       return True;
    end UCI_Token_Squares;
 
-   procedure Replay_Moves (Moves_Str : String) is
+   procedure Replay_Moves (Moves_Str : String; Success : out Boolean) is
       Start_Pos : Integer := Moves_Str'First;
       End_Pos   : Integer;
       Applied   : Boolean;
    begin
+      Success := True;
       while Start_Pos <= Moves_Str'Last loop
          --  Skip any run of spaces so multiple spaces / leading spaces do
          --  not produce an empty token and an unwanted side-to-move flip.
@@ -286,9 +243,11 @@ procedure Prechess_UCI is
                   Record_Game_Move (Tok_F, Tok_T, abs Tok_Piece, Mover_White);
                end if;
             else
-               Put_Line ("info string position command: rejected move '"
-                         & Token
-                         & "' (turn or legality mismatch); board may diverge");
+               Search_Integration.Put_Line_Sync
+                 ("info string position command: rejected move '"
+                  & Token
+                  & "' (turn or legality mismatch); keeping prior valid position");
+               Success := False;
                return;
             end if;
          end;
@@ -297,48 +256,72 @@ procedure Prechess_UCI is
    end Replay_Moves;
 
    procedure Handle_Position (Cmd : String) is
-      Parsed : Boolean := False;
+      use type UCI_Protocol.Position_Mode;
+      Saved_Pos   : constant Search_Integration.Position_Type :=
+        Search_Integration.Capture_Position (Is_White_To_Move);
+      Saved_GMC   : constant Natural := Game_Move_Count;
+      Saved_CE    : constant Integer := pprechess2.Contagem_Empate;
+      Pos_Info    : constant UCI_Protocol.Position_Parse_Result :=
+        UCI_Protocol.Parse_Position (Cmd);
+      Parsed      : Boolean := False;
+      Replay_Ok   : Boolean := True;
+
+      procedure Rollback_Position is
+      begin
+         Search_Integration.Restore_Position (Saved_Pos);
+         Is_White_To_Move           := Saved_Pos.White_To_Move;
+         Game_Move_Count            := Saved_GMC;
+         pprechess2.Contagem_Empate := Saved_CE;
+      end Rollback_Position;
    begin
-      if Cmd = "position startpos"
-        or else (Cmd'Length > 18
-                 and then Cmd (Cmd'First .. Cmd'First + 17) = "position startpos ")
-      then
+      if Pos_Info.Mode = UCI_Protocol.Pos_Startpos then
          Parsed := Search_Integration.Try_Parse_FEN
            ("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", Is_White_To_Move);
-         Reset_Game_Moves;
-
          if Parsed then
-            --  A fresh position also resets the legacy draw-avoidance counter;
-            --  without this, analysing several positions in one session biases
-            --  later unrelated positions with the previous game's counter.
             pprechess2.Contagem_Empate := 0;
-            declare
-               Moves_Idx : constant Integer := Ada.Strings.Fixed.Index (Cmd, " moves ");
-            begin
-               if Moves_Idx > 0 then
-                  Replay_Moves (Trimmed (Cmd (Moves_Idx + 7 .. Cmd'Last)));
-               end if;
-            end;
+            Reset_Game_Moves;
+            if Pos_Info.Has_Moves and then Pos_Info.Moves_Start <= Pos_Info.Moves_End then
+               Replay_Moves
+                 (Trimmed (Cmd (Pos_Info.Moves_Start .. Pos_Info.Moves_End)), Replay_Ok);
+            end if;
+            if Replay_Ok then
+               pragma Assert
+                 (Search_Integration.Is_Valid_Position
+                    (Search_Integration.Capture_Position (Is_White_To_Move), Deep => False));
+            else
+               Rollback_Position;
+            end if;
+         else
+            Rollback_Position;
          end if;
 
-      elsif Cmd'Length > 13 and then Cmd (Cmd'First .. Cmd'First + 12) = "position fen " then
+      elsif Pos_Info.Mode = UCI_Protocol.Pos_FEN then
          declare
-            Fen_Str    : constant String := Trimmed (Cmd (Cmd'First + 13 .. Cmd'Last));
-            Moves_Idx  : constant Integer := Ada.Strings.Fixed.Index (Fen_Str, " moves ");
             Actual_Fen : constant String :=
-              (if Moves_Idx > 0 then Fen_Str (Fen_Str'First .. Moves_Idx - 1) else Fen_Str);
+              Cmd (Pos_Info.FEN_Start .. Pos_Info.FEN_End);
          begin
             Parsed := Search_Integration.Try_Parse_FEN (Actual_Fen, Is_White_To_Move);
             if Parsed then
                pprechess2.Contagem_Empate := 0;
                Reset_Game_Moves;
-               if Moves_Idx > 0 then
-                  Replay_Moves (Trimmed (Fen_Str (Moves_Idx + 7 .. Fen_Str'Last)));
+               if Pos_Info.Has_Moves and then Pos_Info.Moves_Start <= Pos_Info.Moves_End then
+                  Replay_Moves
+                    (Trimmed (Cmd (Pos_Info.Moves_Start .. Pos_Info.Moves_End)), Replay_Ok);
                end if;
+               if Replay_Ok then
+                  pragma Assert
+                    (Search_Integration.Is_Valid_Position
+                       (Search_Integration.Capture_Position (Is_White_To_Move), Deep => False));
+               else
+                  Rollback_Position;
+               end if;
+            else
+               Rollback_Position;
+               Search_Integration.Put_Line_Sync
+                 ("info string position command: invalid FEN rejected; keeping prior board");
             end if;
          end;
       end if;
-
    end Handle_Position;
 
    function Move_To_String (From_Sq, To_Sq, Promo : Integer) return String is
@@ -1376,10 +1359,11 @@ procedure Prechess_UCI is
                        Cand_Gain_Cp     => Cand_Cost.Gain_Cp)
          then
             if Search_Integration.Trace_Root_Decisions then
-               Put_Line ("info string [root-trace] Guard kept Legacy " &
-                         Move_To_String (Legacy_From, Legacy_To, 0) &
-                         " over [" & Stage & "]: " &
-                         Move_To_String (From_Sq, To_Sq, 0));
+               Search_Integration.Put_Line_Sync
+                 ("info string [root-trace] Guard kept Legacy " &
+                  Move_To_String (Legacy_From, Legacy_To, 0) &
+                  " over [" & Stage & "]: " &
+                  Move_To_String (From_Sq, To_Sq, 0));
             end if;
             return;
          end if;
@@ -1390,8 +1374,9 @@ procedure Prechess_UCI is
             Chose_Trap := True;
          end if;
          if Search_Integration.Trace_Root_Decisions then
-            Put_Line ("info string [root-trace] Choose_Root_Correction [" & Stage & "]: " &
-                      Move_To_String (From_Sq, To_Sq, 0));
+            Search_Integration.Put_Line_Sync
+              ("info string [root-trace] Choose_Root_Correction [" & Stage & "]: " &
+               Move_To_String (From_Sq, To_Sq, 0));
          end if;
       end Choose_Root_Correction;
 
@@ -1425,19 +1410,148 @@ procedure Prechess_UCI is
 
    begin
       Last_Verify_Used := False;
+      Search_Integration.Search_Is_Mirrored := False;
+      Search_Integration.Report_For_Black   := not Is_White_To_Move;
+      Best_From  := 0;
+      Best_To    := 0;
       Best_Promo := 0;
-      --  0.9.9.17.16: reserve half of a bounded move budget for Stage 7 when
-      --  the measured legacy cascade reliably completes inside its slice.
-      --  Very short bullet budgets (< 400 ms) keep the old behavior: aborting
-      --  the cascade before it has chosen a move would yield only a fallback.
+      pprechess2.Jogada_Vetada := [others => [others => False]];
+
+      --  Step 1 (§16): Generate all legal root moves and establish a guaranteed
+      --  legal fallback move BEFORE any interruptible search begins.
+      Search_Integration.Snapshot_Legal_Root_Candidates (Is_White_To_Move, Root_Candidates);
+      if Root_Candidates.Count = 0 or else Pending_Searchmoves_Empty then
+         return;   --  terminal position or empty legal searchmoves set -> bestmove 0000
+      end if;
+
+      declare
+         use type Time_Management.Nonnegative_Milliseconds;
+         Fallback_From  : Integer := 0;
+         Fallback_To    : Integer := 0;
+         Fallback_Promo : Integer := 0;
+         Root_Key       : constant TT_Types.Hash_Key :=
+           Search_Integration.Root_Position_Key (Is_White_To_Move);
+         TT_Hit_Entry   : TT_Types.TT_Entry;
+      begin
+         --  Prefer a legal TT move if available and allowed by searchmoves.
+         if TT_Table.Probe_TT (Root_Key, TT_Hit_Entry) then
+            for I in 1 .. Root_Candidates.Count loop
+               declare
+                  C : Search_Integration.Root_Candidate renames
+                        Root_Candidates.Candidates (I);
+               begin
+                  if C.From_Sq = TT_Hit_Entry.Best.From_Sq
+                    and then C.To_Sq = TT_Hit_Entry.Best.To_Sq
+                    and then In_Pending_Searchmoves (C.From_Sq, C.To_Sq, C.Promo)
+                  then
+                     Fallback_From  := C.From_Sq;
+                     Fallback_To    := C.To_Sq;
+                     Fallback_Promo := (if C.Promo /= 0 then C.Promo
+                                        else Promo_Of (C.From_Sq, C.To_Sq));
+                     exit;
+                  end if;
+               end;
+            end loop;
+         end if;
+
+         --  Otherwise pick the first legal root move matching searchmoves.
+         if Fallback_From = 0 then
+            for I in 1 .. Root_Candidates.Count loop
+               declare
+                  C : Search_Integration.Root_Candidate renames
+                        Root_Candidates.Candidates (I);
+               begin
+                  if In_Pending_Searchmoves (C.From_Sq, C.To_Sq, C.Promo) then
+                     Fallback_From  := C.From_Sq;
+                     Fallback_To    := C.To_Sq;
+                     Fallback_Promo := (if C.Promo /= 0 then C.Promo
+                                        else Promo_Of (C.From_Sq, C.To_Sq));
+                     exit;
+                  end if;
+               end;
+            end loop;
+         end if;
+         if Fallback_From = 0 then
+            Fallback_From  := Root_Candidates.Candidates (1).From_Sq;
+            Fallback_To    := Root_Candidates.Candidates (1).To_Sq;
+            Fallback_Promo := (if Root_Candidates.Candidates (1).Promo /= 0
+                               then Root_Candidates.Candidates (1).Promo
+                               else Promo_Of (Fallback_From, Fallback_To));
+         end if;
+
+         --  Zero-budget or pre-aborted search: return legal fallback immediately
+         --  without entering any un-aborted legacy loop.
+         Time_Management.Check_Time;
+         if Time_Management.Search_Aborted
+           or else (not Time_Management.Current_Budget.Unbounded
+                    and then Time_Management.Hard_Limit_Ms = 0)
+         then
+            Best_From  := Fallback_From;
+            Best_To    := Fallback_To;
+            Best_Promo := Fallback_Promo;
+            return;
+         end if;
+
+         --  Panic mode (§15): bypass the un-aborted 50-tier legacy cascade and
+         --  run a bounded shallow alpha-beta search starting from the legal TT
+         --  or root fallback move (retaining normal capture/check/killer/quiet
+         --  ordering and stopping strictly at Hard_Limit_Ms).
+         if Time_Management.Is_Panic_Mode
+           and then not Time_Management.Current_Budget.Unbounded
+         then
+            Best_From  := Fallback_From;
+            Best_To    := Fallback_To;
+            Best_Promo := Fallback_Promo;
+            if Verify_Depth_Opt > 0 then
+               declare
+                  Rem_Panic : constant Time_Management.Nonnegative_Milliseconds :=
+                    Time_Management.Saturating_Subtract
+                      (Time_Management.Hard_Limit_Ms, Time_Management.Elapsed_Ms_64);
+                  Panic_Cap : constant Integer :=
+                    (if Time_Management.Requested_Depth > 0
+                     then Integer'Min (Max_Verify_Depth, Time_Management.Requested_Depth)
+                     else Integer'Min (Verify_Depth_Opt, 6));
+                  R : Tactical_Search.Verify_Result;
+               begin
+                  if Rem_Panic > 0 then
+                     R := Tactical_Search.Verify
+                       (White_To_Move      => Is_White_To_Move,
+                        Chosen_From        => Fallback_From,
+                        Chosen_To          => Fallback_To,
+                        Chosen_Promo       => Fallback_Promo,
+                        Budget_Ms          => Natural (Time_Management.Nonnegative_Milliseconds'Min
+                                                (Rem_Panic, Time_Management.Nonnegative_Milliseconds (Natural'Last))),
+                        Max_Depth          => Integer'Max (1, Panic_Cap),
+                        Margin_Cp          => Verify_Margin_Opt,
+                        Report_Progress    => True,
+                        Searchmoves_Filter => Pending_Searchmoves,
+                        Mate_Target        => Pending_Mate_Target);
+                     Last_Verify_Used := R.Valid;
+                     if R.Valid and then R.Replaced
+                       and then R.Best.From in 1 .. 64
+                       and then R.Best.To in 1 .. 64
+                     then
+                        Best_From  := R.Best.From;
+                        Best_To    := R.Best.To;
+                        Best_Promo := (if R.Best.Promo /= 0 then R.Best.Promo
+                                       else Promo_Of (Best_From, Best_To));
+                     end if;
+                  end if;
+               end;
+            end if;
+            return;
+         end if;
+      end;
+
+      --  0.9.9.17.16 / Claude F1: reserve half of a bounded move budget for Stage 7
+      --  whenever the clock gives at least Min_Reserve_Alloc_Ms (60 ms). Very short
+      --  bullet scrambles below 60 ms keep the full budget for the cascade fallback.
       if Verify_Depth_Opt > 0
-        and then Time_Management.Allocated_Ms >= 400
+        and then Time_Management.Allocated_Ms >= Min_Reserve_Alloc_Ms
         and then Time_Management.Allocated_Ms /= Integer'Last
       then
          Time_Management.Reserve_Time_Slice (Time_Management.Allocated_Ms / 2);
       end if;
-      pprechess2.Jogada_Vetada := [others => [others => False]];
-      Search_Integration.Snapshot_Legal_Root_Candidates (Is_White_To_Move, Root_Candidates);
       Root_Pre_Hang_Cp := Search_Integration.Max_Opponent_See (Is_White_To_Move);
       if Root_Pre_Hang_Cp < 100 then
          Root_Pre_Hang_Cp := 0;
@@ -1448,16 +1562,22 @@ procedure Prechess_UCI is
       --  0.9.9.17.20 warm-up: fill the per-move cost cache once, up front.
       --  Every later stage (safety gates, Net Gate, Stage 6.5, trace) then
       --  reads memoized verdicts instead of re-running the veto sweeps.
-      for I in 1 .. Root_Candidates.Count loop
-         declare
-            C : Search_Integration.Root_Candidate renames
-                  Root_Candidates.Candidates (I);
-            Warmer : constant Move_Cost := Cost_Of (C.From_Sq, C.To_Sq);
-            pragma Unreferenced (Warmer);
-         begin
-            null;
-         end;
-      end loop;
+      --  Skip eager sweep on very tight blitz clocks (<= 250 ms) where lazy
+      --  Cost_Of evaluation preserves Stage-7 verification budget identically.
+      if Verify_Depth_Opt = 0 or else Time_Management.Allocated_Ms > 250 then
+         for I in 1 .. Root_Candidates.Count loop
+            declare
+               C : Search_Integration.Root_Candidate renames
+                     Root_Candidates.Candidates (I);
+               Warmer : constant Move_Cost := Cost_Of (C.From_Sq, C.To_Sq);
+               pragma Unreferenced (Warmer);
+            begin
+               null;
+            end;
+            Time_Management.Check_Time;
+            exit when Time_Management.Search_Aborted;
+         end loop;
+      end if;
 
       --  Stage 0 (E5/S1): play an immediate mate if one exists.
       --  Root_Candidates is the legal snapshot taken at Compute_Best_Move entry.
@@ -1544,7 +1664,8 @@ procedure Prechess_UCI is
                Best_To   := Root_Candidates.Candidates (1).To_Sq;
             end if;
             Best_Promo := Promo_Of (Best_From, Best_To);
-            Put_Line ("info string U1: cascade yielded no move; rescued by legal candidate fallback");
+            Search_Integration.Put_Line_Sync
+              ("info string U1: cascade yielded no move; rescued by legal candidate fallback");
          else
             Best_From := 0; Best_To := 0; Best_Promo := 0;   -- truly terminal
          end if;
@@ -2077,27 +2198,29 @@ procedure Prechess_UCI is
                                    (Is_White_To_Move);
                                  Hits_Q := Pvalidade.Validade (T, Opp_Q);
                                  if Search_Integration.Trace_Root_Decisions then
-                                    Put_Line ("info string [dbg2] " & Move_To_String (F, T, 0)
-                                      & " CF=" & Boolean'Image (Search_Integration.Has_Opponent_Checking_Fork (Is_White_To_Move, T))
-                                      & " DAt=" & Boolean'Image (Search_Integration.Has_Opponent_Double_Attack (Is_White_To_Move, T))
-                                      & " DA0=" & Boolean'Image (Search_Integration.Has_Opponent_Double_Attack (Is_White_To_Move, 0))
-                                      & " Pre=" & Root_Pre_Double_Attack'Image);
+                                    Search_Integration.Put_Line_Sync
+                                      ("info string [dbg2] " & Move_To_String (F, T, 0)
+                                       & " CF=" & Boolean'Image (Search_Integration.Has_Opponent_Checking_Fork (Is_White_To_Move, T))
+                                       & " DAt=" & Boolean'Image (Search_Integration.Has_Opponent_Double_Attack (Is_White_To_Move, T))
+                                       & " DA0=" & Boolean'Image (Search_Integration.Has_Opponent_Double_Attack (Is_White_To_Move, 0))
+                                       & " Pre=" & Root_Pre_Double_Attack'Image);
                                  end if;
                                  Pvalidade.Tabuleiro (F) := Piece;
                                  Pvalidade.Tabuleiro (T) := 0;
                                  if Search_Integration.Trace_Root_Decisions then
-                                    Put_Line ("info string [dbg] " & Move_To_String (F, T, 0)
-                                      & " L=" & Legal'Image & " H=" & Hits_Q'Image
-                                      & " S=" & Boolean'Image (Move_Is_Safe (F, T))
-                                      & " SH=" & Cost_Of (F, T).Self_Hang'Image
-                                      & " Hg=" & Cost_Of (F, T).Hang_Cp'Image
-                                      & " Pre=" & Root_Pre_Hang_Cp'Image
-                                      & " M=" & Cost_Of (F, T).Mate'Image
-                                      & " Fk=" & Cost_Of (F, T).Fork'Image
-                                      & " Th=" & Cost_Of (F, T).Threat'Image
-                                      & " GU=" & Cost_Of (F, T).Guard_Unsafe'Image
-                                      & " DU=" & Cost_Of (F, T).Deflected_Unsafe'Image
-                                      & " DS=" & Cost_Of (F, T).Deep_Safe'Image);
+                                    Search_Integration.Put_Line_Sync
+                                      ("info string [dbg] " & Move_To_String (F, T, 0)
+                                       & " L=" & Legal'Image & " H=" & Hits_Q'Image
+                                       & " S=" & Boolean'Image (Move_Is_Safe (F, T))
+                                       & " SH=" & Cost_Of (F, T).Self_Hang'Image
+                                       & " Hg=" & Cost_Of (F, T).Hang_Cp'Image
+                                       & " Pre=" & Root_Pre_Hang_Cp'Image
+                                       & " M=" & Cost_Of (F, T).Mate'Image
+                                       & " Fk=" & Cost_Of (F, T).Fork'Image
+                                       & " Th=" & Cost_Of (F, T).Threat'Image
+                                       & " GU=" & Cost_Of (F, T).Guard_Unsafe'Image
+                                       & " DU=" & Cost_Of (F, T).Deflected_Unsafe'Image
+                                       & " DS=" & Cost_Of (F, T).Deep_Safe'Image);
                                  end if;
                                  if Legal and then Hits_Q
                                    and then Move_Is_Safe (F, T)
@@ -2114,9 +2237,10 @@ procedure Prechess_UCI is
                end if;
 
                if Search_Integration.Trace_Root_Decisions then
-                  Put_Line ("info string [root-trace] Stage2a tempo-retreat Opp_Q="
-                            & Integer'Image (Opp_Q) & " ret="
-                            & Move_To_String (Ret_From, Ret_To, 0));
+                  Search_Integration.Put_Line_Sync
+                    ("info string [root-trace] Stage2a tempo-retreat Opp_Q="
+                     & Integer'Image (Opp_Q) & " ret="
+                     & Move_To_String (Ret_From, Ret_To, 0));
                end if;
                if Ret_From /= 0 then
                   Choose_Root_Correction (Ret_From, Ret_To, "Stage2a_Tempo_Retreat");
@@ -2400,13 +2524,14 @@ procedure Prechess_UCI is
       Search_Integration.Best_En_Prise_Resolve
         (Is_White_To_Move, Resolve_Found, Resolve_From, Resolve_To);
       if Search_Integration.Trace_Root_Decisions then
-         Put_Line ("info string [root-trace] Stage3 EnPrise found=" &
-           Boolean'Image (Resolve_Found) & " mv=" &
-           Move_To_String (Resolve_From, Resolve_To, 0) &
-           " Best=" & Move_To_String (Best_From, Best_To, 0) &
-           " CRC=" & Boolean'Image (Chose_Root_Correction) &
-           " CWC=" & Boolean'Image (Chose_Winning_Capture) &
-           " Safe=" & (if Resolve_Found then Boolean'Image (Move_Is_Safe (Resolve_From, Resolve_To)) else "N/A"));
+         Search_Integration.Put_Line_Sync
+           ("info string [root-trace] Stage3 EnPrise found=" &
+            Boolean'Image (Resolve_Found) & " mv=" &
+            Move_To_String (Resolve_From, Resolve_To, 0) &
+            " Best=" & Move_To_String (Best_From, Best_To, 0) &
+            " CRC=" & Boolean'Image (Chose_Root_Correction) &
+            " CWC=" & Boolean'Image (Chose_Winning_Capture) &
+            " Safe=" & (if Resolve_Found then Boolean'Image (Move_Is_Safe (Resolve_From, Resolve_To)) else "N/A"));
       end if;
       if Resolve_Found
         and then (Best_From /= Resolve_From or else Best_To /= Resolve_To)
@@ -2446,7 +2571,7 @@ procedure Prechess_UCI is
                         or else Resolve_Net > Current_Net)
             then
                if Search_Integration.Trace_Root_Decisions then
-                  Put_Line ("info string [root-trace] Stage3 RESOLVE-OVERRIDE");
+                  Search_Integration.Put_Line_Sync ("info string [root-trace] Stage3 RESOLVE-OVERRIDE");
                end if;
                Choose_Root_Correction (Resolve_From, Resolve_To, "Stage3_Resolve_Override");
                if Resolve_Gain > 0 then
@@ -2465,7 +2590,7 @@ procedure Prechess_UCI is
            (Is_White_To_Move, Dev_Found, Dev_From, Dev_To);
          if Dev_Found and then Move_Is_Safe (Dev_From, Dev_To) then
             if Search_Integration.Trace_Root_Decisions then
-               Put_Line ("info string [root-trace] Stage3 DEV-VS-HANGING-PAWN");
+               Search_Integration.Put_Line_Sync ("info string [root-trace] Stage3 DEV-VS-HANGING-PAWN");
             end if;
             Choose_Root_Correction (Dev_From, Dev_To, "Stage3_Dev_Vs_Hanging_Pawn");
          else
@@ -2603,15 +2728,18 @@ procedure Prechess_UCI is
                                and then not (Legacy_Was_Capture and then Legacy_See >= 200))))
             then
                if Search_Integration.Trace_Root_Decisions then
-                  Put_Line ("info string [root-trace] Overridden by Legacy: " &
-                            Move_To_String (Legacy_From, Legacy_To, 0));
+                  Search_Integration.Put_Line_Sync
+                    ("info string [root-trace] Overridden by Legacy: " &
+                     Move_To_String (Legacy_From, Legacy_To, 0));
                end if;
                Best_From := Legacy_From;
                Best_To   := Legacy_To;
             end if;
          end if;
          if Search_Integration.Trace_Root_Decisions then
-            Put_Line ("info string [root-trace] Legacy: " & Move_To_String (Legacy_From, Legacy_To, 0) & " Best: " & Move_To_String (Best_From, Best_To, 0));
+            Search_Integration.Put_Line_Sync
+              ("info string [root-trace] Legacy: " & Move_To_String (Legacy_From, Legacy_To, 0) &
+               " Best: " & Move_To_String (Best_From, Best_To, 0));
          end if;
          declare
             Root_Eval : constant Integer :=
@@ -2695,12 +2823,13 @@ procedure Prechess_UCI is
                        and then (Pre_F /= Best_From or else Pre_T /= Best_To)
                      then
                         if Search_Integration.Trace_Root_Decisions then
-                           Put_Line ("info string [root-trace] Pre-Pass HANG-RESCUE: " &
-                                     Move_To_String (Best_From, Best_To, 0) & " -> " &
-                                     Move_To_String (Pre_F, Pre_T, 0)
-                                     & " (incHang=" & Integer'Image (Incumbent_Cost.Hang_Cp)
-                                     & " candHang=" & Integer'Image
-                                         (Cost_Of (Pre_F, Pre_T).Hang_Cp) & ")");
+                           Search_Integration.Put_Line_Sync
+                             ("info string [root-trace] Pre-Pass HANG-RESCUE: " &
+                              Move_To_String (Best_From, Best_To, 0) & " -> " &
+                              Move_To_String (Pre_F, Pre_T, 0)
+                              & " (incHang=" & Integer'Image (Incumbent_Cost.Hang_Cp)
+                              & " candHang=" & Integer'Image
+                                  (Cost_Of (Pre_F, Pre_T).Hang_Cp) & ")");
                         end if;
                         Best_From := Pre_F;
                         Best_To   := Pre_T;
@@ -2779,13 +2908,14 @@ procedure Prechess_UCI is
                                     or else abs Pvalidade.Tabuleiro (C.From_Sq) > 1)))
                   then
                      if Search_Integration.Trace_Root_Decisions then
-                        Put_Line ("info string [root-trace] Overridden by Candidate: " &
-                                  Move_To_String (C.From_Sq, C.To_Sq, 0)
-                                  & " (bestHang=" & Integer'Image (Best_Cost.Hang_Cp)
-                                  & " candHang=" & Integer'Image (Cand_Cost.Hang_Cp)
-                                  & " candNet=" & Integer'Image (Cand_Net)
-                                  & " bestNet=" & Integer'Image
-                                      (Compute_Net_Material (Best_From, Best_To)) & ")");
+                        Search_Integration.Put_Line_Sync
+                          ("info string [root-trace] Overridden by Candidate: " &
+                           Move_To_String (C.From_Sq, C.To_Sq, 0)
+                           & " (bestHang=" & Integer'Image (Best_Cost.Hang_Cp)
+                           & " candHang=" & Integer'Image (Cand_Cost.Hang_Cp)
+                           & " candNet=" & Integer'Image (Cand_Net)
+                           & " bestNet=" & Integer'Image
+                               (Compute_Net_Material (Best_From, Best_To)) & ")");
                      end if;
                      Best_From := C.From_Sq;
                      Best_To   := C.To_Sq;
@@ -2864,13 +2994,14 @@ procedure Prechess_UCI is
          Fresh_F, Fresh_T : Integer := 0;
       begin
          if Search_Integration.Trace_Root_Decisions then
-            Put_Line ("info string [root-trace] Stage6.5 eval=" &
-                      Integer'Image (Root_Eval_65)
-                      & " incumbent=" & Move_To_String (Best_From, Best_To, 0)
-                      & " stale=" & Boolean'Image
-                        ((if Best_From /= 0 then Move_Is_Stale (Best_From, Best_To)
-                          else False))
-                      & " gmoves=" & Integer'Image (Game_Move_Count));
+            Search_Integration.Put_Line_Sync
+              ("info string [root-trace] Stage6.5 eval=" &
+               Integer'Image (Root_Eval_65)
+               & " incumbent=" & Move_To_String (Best_From, Best_To, 0)
+               & " stale=" & Boolean'Image
+                 ((if Best_From /= 0 then Move_Is_Stale (Best_From, Best_To)
+                   else False))
+               & " gmoves=" & Integer'Image (Game_Move_Count));
          end if;
          if Best_From /= 0
            and then Pvalidade.Tabuleiro (Best_To) = 0
@@ -2901,16 +3032,18 @@ procedure Prechess_UCI is
             end loop;
             if Fresh_F /= 0 then
                if Search_Integration.Trace_Root_Decisions then
-                  Put_Line ("info string [root-trace] Stage6.5 ANTI-SHUFFLE: " &
-                            Move_To_String (Best_From, Best_To, 0) & " -> " &
-                            Move_To_String (Fresh_F, Fresh_T, 0));
+                  Search_Integration.Put_Line_Sync
+                    ("info string [root-trace] Stage6.5 ANTI-SHUFFLE: " &
+                     Move_To_String (Best_From, Best_To, 0) & " -> " &
+                     Move_To_String (Fresh_F, Fresh_T, 0));
                end if;
                Best_From := Fresh_F;
                Best_To   := Fresh_T;
             elsif Search_Integration.Trace_Root_Decisions then
-               Put_Line ("info string [root-trace] Stage6.5 stale incumbent kept: " &
-                         Move_To_String (Best_From, Best_To, 0)
-                         & " (eligible fresh candidates: 0)");
+               Search_Integration.Put_Line_Sync
+                 ("info string [root-trace] Stage6.5 stale incumbent kept: " &
+                  Move_To_String (Best_From, Best_To, 0)
+                  & " (eligible fresh candidates: 0)");
             end if;
          end if;
       end;
@@ -2933,11 +3066,20 @@ procedure Prechess_UCI is
       Time_Management.Restore_Time_Slice;
       if Verify_Depth_Opt > 0
         and then Best_From /= 0
-        and then not Time_Management.Search_Aborted
+        and then (not Time_Management.Search_Aborted
+                  or else (Time_Management.Allocated_Ms >= Min_Reserve_Alloc_Ms
+                           and then Time_Management.Allocated_Ms /= Integer'Last))
       then
          declare
+            use type Time_Management.Time_Control_Type;
             Unbounded : constant Boolean :=
-              Time_Management.Allocated_Ms > 3_000_000;
+              Time_Management.Current_Control
+                in Time_Management.Infinite | Time_Management.Fixed_Depth;
+            Clock_Reserved : constant Boolean :=
+              Time_Management.Current_Control
+                in Time_Management.All_In | Time_Management.Tournament
+              and then Time_Management.Allocated_Ms >= Min_Reserve_Alloc_Ms
+              and then Time_Management.Allocated_Ms /= Integer'Last;
             Remaining : Integer := 0;
             Budget    : Natural := 0;
             Depth_Cap : Integer := Verify_Depth_Opt;
@@ -2954,24 +3096,52 @@ procedure Prechess_UCI is
                --  never filled and hashfull stayed near 0.
                Budget := Unbounded_Verify_Budget_Ms;
             else
-               Remaining := Time_Management.Allocated_Ms
-                              - Time_Management.Elapsed_Ms;
-               if Remaining >= 40 then
-                  if Remaining >= 1000 then
-                     Budget := (Remaining * 4) / 5;
-                     if Budget > 8000 then
-                        Budget := 8000;
-                     end if;
+               declare
+                  use type Time_Management.Nonnegative_Milliseconds;
+                  Rem_64 : constant Time_Management.Nonnegative_Milliseconds :=
+                    Time_Management.Saturating_Subtract
+                      (Time_Management.Hard_Limit_Ms, Time_Management.Elapsed_Ms_64);
+               begin
+                  if Rem_64 > Time_Management.Nonnegative_Milliseconds (Integer'Last) then
+                     Remaining := Integer'Last;
                   else
-                     Budget := Remaining / 2;
-                     if Budget < 50 then
-                        Budget := Integer'Max (10, Remaining - 20);
-                     end if;
+                     Remaining := Integer (Rem_64);
                   end if;
-               end if;
+                  if Remaining >= Min_Verify_Remaining_Ms then
+                     Budget := Remaining;
+                     if Time_Management.Current_Control /= Time_Management.Time_Per_Move
+                       and then Budget > 30_000
+                     then
+                        Budget := 30_000;
+                     end if;
+                  elsif Clock_Reserved then
+                     --  Un-aborted legacy 1..3-ply root scans can occasionally
+                     --  overshoot the reserved slice on blitz clocks (e.g.
+                     --  2s+50ms). Grant a small slice strictly clamped to
+                     --  Maximum_Search_Time_Ms inside Ensure_Verify_Budget.
+                     declare
+                        Headroom : constant Time_Management.Nonnegative_Milliseconds :=
+                          Time_Management.Saturating_Subtract
+                            (Time_Management.Maximum_Search_Time_Ms,
+                             Time_Management.Elapsed_Ms_64);
+                     begin
+                        if Headroom >= 25 then
+                           Budget := 25;
+                           Time_Management.Ensure_Verify_Budget (Budget);
+                           Remaining := Budget;
+                        elsif Headroom >= 10 then
+                           Budget := Integer (Headroom);
+                           Time_Management.Ensure_Verify_Budget (Budget);
+                           Remaining := Budget;
+                        end if;
+                     end;
+                  end if;
+               end;
             end if;
 
-            if Unbounded or else Remaining >= 40 then
+            if Unbounded
+              or else (Budget > 0 and then not Time_Management.Search_Aborted)
+            then
                --  0.9.9.17.27: deepened verifier horizon (12 -> 16 plies).
                --  Iterative deepening keeps the last completed depth when the
                --  budget expires, so the deeper cap stays clock-safe; infinite
@@ -3024,17 +3194,20 @@ procedure Prechess_UCI is
                      Mate_Target        => Pending_Mate_Target);
                   Last_Verify_Used := R.Valid;
                   if R.Valid and then R.Replaced
-                    and then not Chose_Trap
+                    and then (not Chose_Trap
+                              or else R.Best_Score - R.Chosen_Score >= Trap_Override_Cp
+                              or else R.Chosen_Score <= -Tactical_Search.Mate_Threshold)
                     and then R.Best.From in 1 .. 64
                     and then R.Best.To in 1 .. 64
                   then
                      if Search_Integration.Trace_Root_Decisions then
-                        Put_Line ("info string [root-trace] Stage7 VERIFY replaced " &
-                                  Move_To_String (Best_From, Best_To, 0) & " -> " &
-                                  Move_To_String (R.Best.From, R.Best.To, R.Best.Promo)
-                                  & " (chosen=" & Integer'Image (R.Chosen_Score)
-                                  & " best=" & Integer'Image (R.Best_Score)
-                                  & " depth" & Integer'Image (R.Depth) & ")");
+                        Search_Integration.Put_Line_Sync
+                          ("info string [root-trace] Stage7 VERIFY replaced " &
+                           Move_To_String (Best_From, Best_To, 0) & " -> " &
+                           Move_To_String (R.Best.From, R.Best.To, R.Best.Promo)
+                           & " (chosen=" & Integer'Image (R.Chosen_Score)
+                           & " best=" & Integer'Image (R.Best_Score)
+                           & " depth" & Integer'Image (R.Depth) & ")");
                      end if;
                      Best_From  := R.Best.From;
                      Best_To    := R.Best.To;
@@ -3042,9 +3215,13 @@ procedure Prechess_UCI is
                                     else Promo_Of (Best_From, Best_To));
                   end if;
                exception
-                  when others =>
+                  when E : others =>
                      Last_Verify_Used := False;
-                     null; --  verification is additive: on any error keep the move
+                     if Debug_Mode or else Search_Integration.Trace_Root_Decisions then
+                        Search_Integration.Put_Line_Sync
+                          ("info string verifier fallback: "
+                           & Ada.Exceptions.Exception_Name (E));
+                     end if;
                end;
             end if;
          end;
@@ -3074,9 +3251,10 @@ procedure Prechess_UCI is
             end loop;
 
             if not Is_Legal_Candidate then
-               Put_Line ("info string L2 legality assert failed for move "
-                         & Move_To_String (Best_From, Best_To, 0)
-                         & "; falling back to legal candidate");
+               Search_Integration.Put_Line_Sync
+                 ("info string L2 legality assert failed for move "
+                  & Move_To_String (Best_From, Best_To, 0)
+                  & "; falling back to legal candidate");
                Best_From := 0; Best_To := 0;
                for I in 1 .. Root_Candidates.Count loop
                   declare
@@ -3117,32 +3295,27 @@ procedure Prechess_UCI is
 
    function Try_Parse_Integer (S : String; Value : out Integer) return Boolean is
    begin
-      Value := Integer'Value (Ada.Strings.Fixed.Trim (S, Ada.Strings.Both));
-      return True;
-   exception
-      when others =>
-         Value := 0;
-         return False;
+      return UCI_Protocol.Try_Parse_Integer_Strict (S, Value);
    end Try_Parse_Integer;
 
    procedure Handle_Setoption (Cmd : String) is
-      Low_Cmd   : constant String := Ada.Characters.Handling.To_Lower (Cmd);
-      Name_Pos  : constant Integer := Ada.Strings.Fixed.Index (Low_Cmd, "name ");
-      Value_Pos : constant Integer := Ada.Strings.Fixed.Index (Low_Cmd, " value ");
+      Parsed : constant UCI_Protocol.Setoption_Parse_Result :=
+        UCI_Protocol.Parse_Setoption (Cmd);
    begin
-      if Name_Pos = 0 then
+      if not Parsed.Valid then
+         if Debug_Mode then
+            Search_Integration.Put_Line_Sync
+              ("info string ignored malformed setoption command");
+         end if;
          return;
       end if;
 
       declare
-         Opt_Name : constant String :=
-           (if Value_Pos > 0
-            then Trimmed (Cmd (Name_Pos + 5 .. Value_Pos - 1))
-            else Trimmed (Cmd (Name_Pos + 5 .. Cmd'Last)));
+         Opt_Name  : constant String := Cmd (Parsed.Name_Start .. Parsed.Name_End);
          Norm_Name : constant String := Ada.Characters.Handling.To_Lower (Opt_Name);
          Opt_Value : constant String :=
-           (if Value_Pos > 0
-            then Trimmed (Cmd (Value_Pos + 7 .. Cmd'Last))
+           (if Parsed.Has_Value and then Parsed.Value_Start <= Parsed.Value_End
+            then Cmd (Parsed.Value_Start .. Parsed.Value_End)
             else "");
       begin
          if Norm_Name = "hash" then
@@ -3154,9 +3327,10 @@ procedure Prechess_UCI is
                   if MB > TT_Table.Max_Size_MB then MB := TT_Table.Max_Size_MB; end if;
                   TT_Table.Resize_TT (MB);
                   if TT_Table.Current_Size_MB /= MB then
-                     Put_Line ("info string Hash resize to" & Integer'Image (MB) &
-                               " MB failed; actual Hash =" &
-                               Integer'Image (TT_Table.Current_Size_MB) & " MB");
+                     Search_Integration.Put_Line_Sync
+                       ("info string Hash resize to" & Integer'Image (MB) &
+                        " MB failed; actual Hash =" &
+                        Integer'Image (TT_Table.Current_Size_MB) & " MB");
                      if TT_Table.Current_Size_MB >= TT_Table.Min_Size_MB then
                         Tactical_Search.Set_Hash_MB (TT_Table.Current_Size_MB);
                      end if;
@@ -3164,7 +3338,8 @@ procedure Prechess_UCI is
                      Tactical_Search.Set_Hash_MB (MB);
                   end if;
                else
-                  Put_Line ("info string ignored malformed Hash value: " & Opt_Value);
+                  Search_Integration.Put_Line_Sync
+                    ("info string ignored malformed Hash value: " & Opt_Value);
                end if;
             end;
          elsif Norm_Name = "clear hash" or else Norm_Name = "clear_hash" then
@@ -3177,7 +3352,8 @@ procedure Prechess_UCI is
                if Try_Parse_Integer (Opt_Value, Val) then
                   Time_Management.Set_Move_Overhead (Val);
                else
-                  Put_Line ("info string ignored malformed Move Overhead value: " & Opt_Value);
+                  Search_Integration.Put_Line_Sync
+                    ("info string ignored malformed Move Overhead value: " & Opt_Value);
                end if;
             end;
          elsif Norm_Name = "castle_bonus"
@@ -3188,12 +3364,21 @@ procedure Prechess_UCI is
            or else Norm_Name = "mobility_weight"
          then
             declare
-               Val : Integer;
+               Val     : Integer;
+               Max_Val : constant Integer :=
+                 (if Norm_Name = "castle_bonus" or else Norm_Name = "queen_tempo_penalty"
+                  then 300
+                  elsif Norm_Name = "central_pawn_bonus" then 250
+                  elsif Norm_Name = "development_bonus" then 200
+                  elsif Norm_Name = "defended_piece_bonus" then 150
+                  else 100);
             begin
                if Try_Parse_Integer (Opt_Value, Val) then
+                  Val := Integer'Max (0, Integer'Min (Max_Val, Val));
                   Search_Integration.Set_Heuristic_Option (Norm_Name, Val);
                else
-                  Put_Line ("info string ignored malformed option value: " & Opt_Value);
+                  Search_Integration.Put_Line_Sync
+                    ("info string ignored malformed option value: " & Opt_Value);
                end if;
             end;
          elsif Norm_Name = "trace_root_decisions" then
@@ -3205,7 +3390,8 @@ procedure Prechess_UCI is
                elsif Low_Val = "false" or else Low_Val = "0" then
                   Search_Integration.Trace_Root_Decisions := False;
                else
-                  Put_Line ("info string ignored malformed option value: " & Opt_Value);
+                  Search_Integration.Put_Line_Sync
+                    ("info string ignored malformed option value: " & Opt_Value);
                end if;
             end;
          elsif Norm_Name = "verify_depth" or else Norm_Name = "verify_margin" then
@@ -3223,103 +3409,150 @@ procedure Prechess_UCI is
                      Verify_Margin_Opt := Val;
                   end if;
                else
-                  Put_Line ("info string ignored malformed option value: " & Opt_Value);
+                  Search_Integration.Put_Line_Sync
+                    ("info string ignored malformed option value: " & Opt_Value);
                end if;
             end;
+         elsif Debug_Mode then
+            Search_Integration.Put_Line_Sync ("info string unknown option: " & Opt_Name);
          end if;
       end;
    end Handle_Setoption;
 
    procedure Report_Uci_Options is
    begin
-      Put_Line ("id name Prechess UCI 0.9.9.17.34");
-      Put_Line ("id author Strapasson Jose Lauro, Legacy 0.7.8 and Arthur Matheus further releases");
-      Put_Line
+      Search_Integration.Put_Line_Sync ("id name " & UCI_Protocol.Engine_ID_Name);
+      Search_Integration.Put_Line_Sync ("id author " & UCI_Protocol.Engine_ID_Author);
+      Search_Integration.Put_Line_Sync
         ("option name Hash type spin default"
          & Integer'Image (TT_Table.Default_Size_MB)
          & " min" & Integer'Image (TT_Table.Min_Size_MB)
          & " max" & Integer'Image (TT_Table.Max_Size_MB));
-      Put_Line ("option name Clear Hash type button");
-      Put_Line
+      Search_Integration.Put_Line_Sync ("option name Clear Hash type button");
+      Search_Integration.Put_Line_Sync
         ("option name Move Overhead type spin default"
          & Integer'Image (Time_Management.Default_Move_Overhead_Ms)
          & " min" & Integer'Image (Time_Management.Min_Move_Overhead_Ms)
          & " max" & Integer'Image (Time_Management.Max_Move_Overhead_Ms));
-      Put_Line ("option name Castle_Bonus type spin default 80 min 0 max 300");
-      Put_Line ("option name Development_Bonus type spin default 40 min 0 max 200");
-      Put_Line ("option name Queen_Tempo_Penalty type spin default 60 min 0 max 300");
-      Put_Line ("option name Central_Pawn_Bonus type spin default 50 min 0 max 250");
-      Put_Line ("option name Defended_Piece_Bonus type spin default 25 min 0 max 150");
-      Put_Line ("option name Mobility_Weight type spin default 10 min 0 max 100");
-      Put_Line ("option name Trace_Root_Decisions type check default false");
-      Put_Line ("option name Verify_Depth type spin default 8 min 0 max 20");
-      Put_Line
+      Search_Integration.Put_Line_Sync ("option name Castle_Bonus type spin default 80 min 0 max 300");
+      Search_Integration.Put_Line_Sync ("option name Development_Bonus type spin default 40 min 0 max 200");
+      Search_Integration.Put_Line_Sync ("option name Queen_Tempo_Penalty type spin default 60 min 0 max 300");
+      Search_Integration.Put_Line_Sync ("option name Central_Pawn_Bonus type spin default 50 min 0 max 250");
+      Search_Integration.Put_Line_Sync ("option name Defended_Piece_Bonus type spin default 25 min 0 max 150");
+      Search_Integration.Put_Line_Sync ("option name Mobility_Weight type spin default 10 min 0 max 100");
+      Search_Integration.Put_Line_Sync ("option name Trace_Root_Decisions type check default false");
+      Search_Integration.Put_Line_Sync ("option name Verify_Depth type spin default 8 min 0 max 20");
+      Search_Integration.Put_Line_Sync
         ("option name Verify_Margin type spin default"
          & Integer'Image (Tactical_Search.Veto_Margin_Cp)
          & " min 0 max" & Integer'Image (Max_Verify_Margin));
-      Put_Line ("uciok");
-      Flush (Standard_Output);
+      Search_Integration.Put_Line_Sync ("uciok");
    end Report_Uci_Options;
 
    ----------------------------------------------------------------------------
    --  SEARCH CONTROL & ASYNC SEARCH WORKER (ZOE TIER 1 - GATES P2, P3, P4)
    ----------------------------------------------------------------------------
    protected Search_Control is
-      procedure Start_Search (Is_Infinite : Boolean; Is_Ponder : Boolean := False);
+      procedure Start_Search
+        (Is_Infinite    : Boolean;
+         Is_Ponder      : Boolean := False;
+         Ponder_Input   : Time_Management.Go_Time_Input :=
+           (Is_White => True, others => <>);
+         Ponder_Bounded : Boolean := False;
+         Assigned_Gen   : out UCI_Protocol.Generation_ID);
       procedure Request_Stop;
       procedure Request_Quit;
       procedure Clear_Ponder;
-      procedure Worker_Finished;
+      procedure Worker_Finished (Completed_Gen : UCI_Protocol.Generation_ID);
       function Is_Searching return Boolean;
       function Is_Infinite return Boolean;
       function Is_Pondering return Boolean;
       function Stop_Requested return Boolean;
       function Quit_Requested return Boolean;
+      function Current_Generation return UCI_Protocol.Generation_ID;
+      function Current_Lifecycle return UCI_Protocol.Search_Lifecycle_State;
       entry Wait_Search_Done;
    private
-      Searching     : Boolean := False;
-      Infinite_Mode : Boolean := False;
-      Ponder_Mode   : Boolean := False;
-      Stop_Flag     : Boolean := False;
-      Quit_Flag     : Boolean := False;
+      Searching            : Boolean := False;
+      Infinite_Mode        : Boolean := False;
+      Ponder_Mode          : Boolean := False;
+      Stop_Flag            : Boolean := False;
+      Quit_Flag            : Boolean := False;
+      Generation           : UCI_Protocol.Generation_ID := 0;
+      Lifecycle            : UCI_Protocol.Search_Lifecycle_State :=
+        UCI_Protocol.State_Idle;
+      Saved_Ponder_Input   : Time_Management.Go_Time_Input :=
+        (Is_White => True, others => <>);
+      Saved_Ponder_Bounded : Boolean := False;
    end Search_Control;
 
    protected body Search_Control is
-      procedure Start_Search (Is_Infinite : Boolean; Is_Ponder : Boolean := False) is
+      procedure Start_Search
+        (Is_Infinite    : Boolean;
+         Is_Ponder      : Boolean := False;
+         Ponder_Input   : Time_Management.Go_Time_Input :=
+           (Is_White => True, others => <>);
+         Ponder_Bounded : Boolean := False;
+         Assigned_Gen   : out UCI_Protocol.Generation_ID) is
       begin
-         Searching     := True;
-         Infinite_Mode := Is_Infinite;
-         Ponder_Mode   := Is_Ponder;
-         Stop_Flag     := False;
-         Quit_Flag     := False;
+         Generation           := Generation + 1;
+         Assigned_Gen         := Generation;
+         Searching            := True;
+         Infinite_Mode        := Is_Infinite;
+         Ponder_Mode          := Is_Ponder;
+         Stop_Flag            := False;
+         Quit_Flag            := False;
+         Lifecycle            :=
+           (if Is_Ponder then UCI_Protocol.State_Pondering
+            else UCI_Protocol.State_Searching);
+         Saved_Ponder_Input   := Ponder_Input;
+         Saved_Ponder_Bounded := Ponder_Bounded;
       end Start_Search;
 
       procedure Request_Stop is
       begin
-         Stop_Flag := True;
+         Stop_Flag   := True;
          Ponder_Mode := False;
-         Time_Management.Stop_Search;
+         if Searching then
+            Lifecycle := UCI_Protocol.State_Stop_Requested;
+         end if;
+         Time_Management.Request_Stop (Time_Management.External_Stop);
       end Request_Stop;
 
       procedure Request_Quit is
       begin
-         Quit_Flag := True;
+         Quit_Flag   := True;
          Ponder_Mode := False;
-         Time_Management.Stop_Search;
+         if Searching then
+            Lifecycle := UCI_Protocol.State_Stop_Requested;
+         end if;
+         Time_Management.Request_Stop (Time_Management.Quit_Requested);
       end Request_Quit;
 
       procedure Clear_Ponder is
       begin
+         if not Ponder_Mode then
+            return;
+         end if;
          Ponder_Mode := False;
-         --  Ponderhit arrives for an active ponder search; stop any infinite
-         --  hold so Execute_Search emits bestmove promptly.
-         Time_Management.Stop_Search;
+         Lifecycle   := UCI_Protocol.State_Searching;
+         if Saved_Ponder_Bounded then
+            --  Timed/bounded ponderhit: transition cleanly into the real
+            --  search budget starting from ponderhit arrival without aborting.
+            Time_Management.Activate_Ponderhit (Saved_Ponder_Input);
+         else
+            --  Bare `go ponder` without clock/depth/nodes: stop cleanly now.
+            Time_Management.Request_Stop (Time_Management.External_Stop);
+         end if;
       end Clear_Ponder;
 
-      procedure Worker_Finished is
+      procedure Worker_Finished (Completed_Gen : UCI_Protocol.Generation_ID) is
       begin
-         Searching   := False;
-         Ponder_Mode := False;
+         if Completed_Gen = Generation then
+            Searching   := False;
+            Ponder_Mode := False;
+            Lifecycle   := UCI_Protocol.State_Idle;
+         end if;
       end Worker_Finished;
 
       function Is_Searching return Boolean is (Searching);
@@ -3327,6 +3560,8 @@ procedure Prechess_UCI is
       function Is_Pondering return Boolean is (Ponder_Mode);
       function Stop_Requested return Boolean is (Stop_Flag);
       function Quit_Requested return Boolean is (Quit_Flag);
+      function Current_Generation return UCI_Protocol.Generation_ID is (Generation);
+      function Current_Lifecycle return UCI_Protocol.Search_Lifecycle_State is (Lifecycle);
 
       entry Wait_Search_Done when not Searching is
       begin
@@ -3334,7 +3569,10 @@ procedure Prechess_UCI is
       end Wait_Search_Done;
    end Search_Control;
 
-   procedure Execute_Search (Infinite : Boolean) is
+   procedure Execute_Search
+     (Infinite : Boolean;
+      Gen_Id   : UCI_Protocol.Generation_ID)
+   is
       Best_From, Best_To, Best_Promo : Integer := 0;
    begin
       TT_Table.New_Generation;
@@ -3575,12 +3813,16 @@ procedure Prechess_UCI is
          end loop;
       end if;
 
-      --  UCI protocol: emit bestmove unless quit was requested without a preceding stop.
-      if not Search_Control.Quit_Requested or else Search_Control.Stop_Requested then
+      --  UCI protocol: emit bestmove unless quit was requested without a preceding stop
+      --  or this search belongs to a superseded generation.
+      if (not Search_Control.Quit_Requested or else Search_Control.Stop_Requested)
+        and then Gen_Id = Search_Control.Current_Generation
+      then
          if Best_From = 0 and then Best_To = 0 then
-            Put_Line ("bestmove 0000");
+            Search_Integration.Put_Line_Sync ("bestmove 0000");
          else
-            Put_Line ("bestmove " & Move_To_String (Best_From, Best_To, Best_Promo));
+            Search_Integration.Put_Line_Sync
+              ("bestmove " & Move_To_String (Best_From, Best_To, Best_Promo));
             --  0.9.9.17.9: remember our own quiet reversible move for the
             --  anti-shuffle arbitration (Stage 6.5). Deduped by
             --  Record_Game_Move against repeated "go" on the same position.
@@ -3590,44 +3832,58 @@ procedure Prechess_UCI is
                                  Is_White_To_Move);
             end if;
          end if;
-         Flush (Standard_Output);
       end if;
 
-      Search_Control.Worker_Finished;
+      Search_Control.Worker_Finished (Gen_Id);
    exception
       when E : others =>
          --  0.9.9.17.20: a GUI that received no reply would wait (and may
-         --  forfeit on time). Always terminate the go with a legal sentinel.
+         --  forfeit on time). Always clear Searching first so shutdown cannot deadlock.
          Time_Management.Restore_Time_Slice;
-         Put_Line ("info string search error: " & Ada.Exceptions.Exception_Information (E));
-         Put_Line ("bestmove 0000");
-         Flush (Standard_Output);
-         Search_Control.Worker_Finished;
+         Search_Integration.Put_Line_Sync
+           ("info string search error: " & Ada.Exceptions.Exception_Information (E));
+         if (not Search_Control.Quit_Requested or else Search_Control.Stop_Requested)
+           and then Gen_Id = Search_Control.Current_Generation
+         then
+            Search_Integration.Put_Line_Sync ("bestmove 0000");
+         end if;
+         Search_Control.Worker_Finished (Gen_Id);
    end Execute_Search;
 
    task Search_Worker with Storage_Size => 4 * 1024 * 1024 is
-      entry Start (Infinite_Mode : Boolean);
+      entry Start
+        (Infinite_Mode : Boolean;
+         Gen_Id        : UCI_Protocol.Generation_ID);
       entry Shutdown;
    end Search_Worker;
 
    task body Search_Worker is
       Local_Infinite : Boolean;
+      Local_Gen      : UCI_Protocol.Generation_ID := 0;
    begin
       loop
          select
-            accept Start (Infinite_Mode : Boolean) do
+            accept Start
+              (Infinite_Mode : Boolean;
+               Gen_Id        : UCI_Protocol.Generation_ID)
+            do
                Local_Infinite := Infinite_Mode;
+               Local_Gen      := Gen_Id;
             end Start;
 
             begin
-               Execute_Search (Local_Infinite);
+               Execute_Search (Local_Infinite, Local_Gen);
             exception
                when E : others =>
                   Time_Management.Restore_Time_Slice;
-                  Put_Line ("info string search error: " & Ada.Exceptions.Exception_Information (E));
-                  Put_Line ("bestmove 0000");
-                  Flush (Standard_Output);
-                  Search_Control.Worker_Finished;
+                  Search_Integration.Put_Line_Sync
+                    ("info string search error: " & Ada.Exceptions.Exception_Information (E));
+                  if (not Search_Control.Quit_Requested or else Search_Control.Stop_Requested)
+                    and then Local_Gen = Search_Control.Current_Generation
+                  then
+                     Search_Integration.Put_Line_Sync ("bestmove 0000");
+                  end if;
+                  Search_Control.Worker_Finished (Local_Gen);
             end;
          or
             accept Shutdown;
@@ -3637,88 +3893,35 @@ procedure Prechess_UCI is
    end Search_Worker;
 
    procedure Handle_Go (Cmd : String) is
-      WTime, BTime, WInc, BInc, Moves_To_Go, Move_Time, Depth : Integer := 0;
-      Nodes_Limit     : Long_Long_Integer := 0;
-      Perft_Depth     : Integer := -1;
+      use type UCI_Protocol.Parse_Error_Code;
+      Parsed          : UCI_Protocol.UCI_Go_Parameters;
       Max_Perft_Depth : constant Integer := 6;
-      Infinite        : Boolean := False;
-      Ponder          : Boolean := False;
-      Pos             : Integer := Cmd'First + 2;
+      Launch_Gen      : UCI_Protocol.Generation_ID := 0;
 
-      function Next_Token (Tok_Start, Tok_End : out Integer) return Boolean is
-      begin
-         Tok_Start := Ada.Strings.Fixed.Index_Non_Blank (Cmd (Pos .. Cmd'Last));
-         if Tok_Start = 0 then
-            Tok_End := 0;
-            return False;
-         end if;
-         Tok_End := Ada.Strings.Fixed.Index (Cmd (Tok_Start .. Cmd'Last), " ");
-         if Tok_End = 0 then
-            Tok_End := Cmd'Last;
-            Pos := Cmd'Last + 1;
-         else
-            Pos := Tok_End + 1;
-            Tok_End := Tok_End - 1;
-         end if;
-         return True;
-      end Next_Token;
-
-      function Get_Next_Int return Integer is
-         TS, TE, Val : Integer;
-      begin
-         if Next_Token (TS, TE) then
-            if Try_Parse_Integer (Cmd (TS .. TE), Val) then
-               return Val;
-            end if;
-         end if;
-         return 0;
-      end Get_Next_Int;
-
-      function Get_Next_Nodes return Long_Long_Integer is
-         TS, TE : Integer;
-      begin
-         if Next_Token (TS, TE) then
-            declare
-               Tok : constant String := Cmd (TS .. TE);
-               Val : Long_Long_Integer;
-            begin
-               Val := Long_Long_Integer'Value (Tok);
-               if Val > 0 then
-                  return Val;
-               else
-                  Put_Line ("info string go nodes ignored: " & Tok);
-               end if;
-            exception
-               when others =>
-                  Put_Line ("info string go nodes ignored: " & Tok);
-            end;
-         end if;
-         return 0;
-      end Get_Next_Nodes;
-
-      procedure Parse_Searchmoves is
+      procedure Filter_Searchmoves (Raw : String) is
          Legal_List : Move_Gen.Move_List;
+         Pos        : Integer := Raw'First;
          TS, TE     : Integer;
          F, T, P    : Integer;
-         Saved_Pos  : Integer;
       begin
+         if Raw'Length = 0 then
+            return;
+         end if;
          Move_Gen.Generate_Legal_Moves (Is_White_To_Move, Legal_List);
-         loop
-            Saved_Pos := Pos;
-            exit when not Next_Token (TS, TE);
+         while Pos <= Raw'Last loop
+            TS := Ada.Strings.Fixed.Index_Non_Blank (Raw (Pos .. Raw'Last));
+            exit when TS = 0;
+            TE := Ada.Strings.Fixed.Index (Raw (TS .. Raw'Last), " ");
+            if TE = 0 then
+               TE := Raw'Last;
+               Pos := Raw'Last + 1;
+            else
+               Pos := TE + 1;
+               TE := TE - 1;
+            end if;
             declare
-               Tok : constant String := Ada.Characters.Handling.To_Lower (Cmd (TS .. TE));
+               Tok : constant String := Ada.Characters.Handling.To_Lower (Raw (TS .. TE));
             begin
-               if Tok = "wtime" or else Tok = "btime" or else Tok = "winc"
-                 or else Tok = "binc" or else Tok = "movestogo"
-                 or else Tok = "movetime" or else Tok = "depth"
-                 or else Tok = "nodes" or else Tok = "mate"
-                 or else Tok = "infinite" or else Tok = "ponder"
-                 or else Tok = "perft" or else Tok = "searchmoves"
-               then
-                  Pos := Saved_Pos;
-                  exit;
-               end if;
                if UCI_Token_Squares (Tok, F, T) then
                   P := 0;
                   if Tok'Length = 5 then
@@ -3748,86 +3951,97 @@ procedure Prechess_UCI is
                end if;
             end;
          end loop;
-      end Parse_Searchmoves;
+      end Filter_Searchmoves;
    begin
       if Search_Control.Is_Searching then
-         Put_Line ("info string search already in progress");
-         Flush (Standard_Output);
+         Search_Integration.Put_Line_Sync ("info string search already in progress");
          return;
       end if;
 
-      Pending_Searchmoves := Tactical_Search.Empty_Move_List;
-      Pending_Mate_Target := 0;
+      Pending_Searchmoves       := Tactical_Search.Empty_Move_List;
+      Pending_Searchmoves_Empty := False;
+      Pending_Mate_Target       := 0;
 
-      declare
-         TS, TE : Integer;
-      begin
-         while Next_Token (TS, TE) loop
-            declare
-               Tok : constant String := Ada.Characters.Handling.To_Lower (Cmd (TS .. TE));
-            begin
-               if Tok = "wtime" then WTime := Get_Next_Int;
-               elsif Tok = "btime" then BTime := Get_Next_Int;
-               elsif Tok = "winc" then WInc := Get_Next_Int;
-               elsif Tok = "binc" then BInc := Get_Next_Int;
-               elsif Tok = "movestogo" then Moves_To_Go := Get_Next_Int;
-               elsif Tok = "movetime" then Move_Time := Get_Next_Int;
-               elsif Tok = "depth" then Depth := Get_Next_Int;
-               elsif Tok = "nodes" then Nodes_Limit := Get_Next_Nodes;
-               elsif Tok = "mate" then
-                  Pending_Mate_Target := Natural'Max (0, Get_Next_Int);
-               elsif Tok = "infinite" then Infinite := True;
-               elsif Tok = "perft" then Perft_Depth := Get_Next_Int;
-               elsif Tok = "ponder" then Ponder := True;
-               elsif Tok = "searchmoves" then Parse_Searchmoves;
-               end if;
-            end;
-         end loop;
-      end;
+      UCI_Protocol.Parse_Go (Cmd, Is_White_To_Move, Parsed);
+      if Parsed.Bad_Token_Count > 0
+        and then Parsed.First_Error.Code /= UCI_Protocol.No_Error
+      then
+         Search_Integration.Put_Line_Sync
+           ("info string " & UCI_Protocol.Error_Text (Parsed.First_Error));
+      end if;
 
-      if Perft_Depth >= 0 then
-         if Perft_Depth > Max_Perft_Depth then
-            Put_Line ("info string perft depth too large; max is"
-                      & Integer'Image (Max_Perft_Depth));
-            Flush (Standard_Output);
+      if Parsed.Perft_Requested then
+         if Parsed.Perft_Depth < 0 then
+            Search_Integration.Put_Line_Sync ("info string perft depth invalid (must be >= 0)");
             return;
-         elsif Perft_Depth = 0 then
-            Put_Line ("perft 0 1");
-            Flush (Standard_Output);
+         elsif Parsed.Perft_Depth > Max_Perft_Depth then
+            Search_Integration.Put_Line_Sync
+              ("info string perft depth too large; max is" & Integer'Image (Max_Perft_Depth));
+            return;
+         elsif Parsed.Perft_Depth = 0 then
+            Search_Integration.Put_Line_Sync ("perft 0 1");
             return;
          else
-            Move_Gen.Perft_Divide (Perft_Depth, Is_White_To_Move);
-            Flush (Standard_Output);
+            Move_Gen.Perft_Divide (Parsed.Perft_Depth, Is_White_To_Move);
             return;
          end if;
       end if;
 
+      if Parsed.Searchmoves_Requested then
+         if Parsed.Searchmoves_Start <= Parsed.Searchmoves_End then
+            Filter_Searchmoves (Cmd (Parsed.Searchmoves_Start .. Parsed.Searchmoves_End));
+         end if;
+         if Pending_Searchmoves.N = 0 then
+            Pending_Searchmoves_Empty := True;
+            Search_Integration.Put_Line_Sync
+              ("info string searchmoves: no legal moves matched");
+         end if;
+      end if;
+
+      Pending_Mate_Target := Parsed.Mate_Target;
+
       if Search_Integration.Is_Draw then
-         Put_Line ("info string position is drawn under FIDE rules "
-                   & "(repetition, 50-move or dead position); playing on");
+         Search_Integration.Put_Line_Sync
+           ("info string position is drawn under FIDE rules "
+            & "(repetition, 50-move or dead position); playing on");
       end if;
 
       TT_Types.Nodes_Searched := 0;
 
-      --  When pondering (`go ponder`), never let clock budget exit before `stop` or `ponderhit`.
-      Time_Management.Start_Search
-        (WTime, BTime, WInc, BInc, Moves_To_Go, Move_Time, Depth,
-         Is_White_To_Move, Infinite or else Ponder, Nodes_Limit);
-
-      Search_Control.Start_Search (Infinite, Ponder);
-      Search_Worker.Start (Infinite);
+      declare
+         Ponder_Has_Limit : constant Boolean :=
+           Parsed.Time_Input.WTime_Given
+           or else Parsed.Time_Input.BTime_Given
+           or else Parsed.Time_Input.Move_Time_Given
+           or else Parsed.Time_Input.Depth_Given
+           or else Parsed.Time_Input.Nodes_Given;
+      begin
+         --  When pondering (`go ponder`), never let clock budget exit before `stop` or `ponderhit`.
+         Time_Management.Start_Search_64 (Parsed.Time_Input);
+         Search_Control.Start_Search
+           (Is_Infinite    => Parsed.Infinite,
+            Is_Ponder      => Parsed.Ponder,
+            Ponder_Input   => Parsed.Time_Input,
+            Ponder_Bounded => Parsed.Ponder and then Ponder_Has_Limit,
+            Assigned_Gen   => Launch_Gen);
+      end;
+      Search_Worker.Start (Parsed.Infinite, Launch_Gen);
    end Handle_Go;
 
    procedure Print_Ascii_Board is
+      Row_Buf : String (1 .. 36);
    begin
-      Put_Line (" +---+---+---+---+---+---+---+---+");
+      Search_Integration.Put_Line_Sync (" +---+---+---+---+---+---+---+---+");
       for R in reverse 1 .. 8 loop
-         Ada.Text_IO.Put (Integer'Image (R) (2 .. 2) & " |");
+         Row_Buf (1) := Character'Val (Character'Pos ('0') + R);
+         Row_Buf (2) := ' ';
+         Row_Buf (3) := '|';
          for F in 1 .. 8 loop
             declare
                Sq : constant Integer := Move_Validation.Square_Of (R, F);
                P  : constant Integer := Pvalidade.Tabuleiro (Sq);
                Ch : Character := '.';
+               Idx : constant Integer := 4 + (F - 1) * 4;
             begin
                case P is
                   when 1      => Ch := 'P';
@@ -3844,49 +4058,70 @@ procedure Prechess_UCI is
                   when -999   => Ch := 'k';
                   when others => Ch := '.';
                end case;
-               Ada.Text_IO.Put (" " & Ch & " |");
+               Row_Buf (Idx)     := ' ';
+               Row_Buf (Idx + 1) := Ch;
+               Row_Buf (Idx + 2) := ' ';
+               Row_Buf (Idx + 3) := '|';
             end;
          end loop;
-         Ada.Text_IO.New_Line;
-         Put_Line (" +---+---+---+---+---+---+---+---+");
+         Search_Integration.Put_Line_Sync (Row_Buf (1 .. 35));
+         Search_Integration.Put_Line_Sync (" +---+---+---+---+---+---+---+---+");
       end loop;
-      Put_Line ("   a   b   c   d   e   f   g   h");
-      Put_Line ("Turn: " & (if Is_White_To_Move then "White" else "Black"));
-      Put_Line ("Castling: "
-                & (if Move_Validation.White_Castling_K then "K" else "")
-                & (if Move_Validation.White_Castling_Q then "Q" else "")
-                & (if Move_Validation.Black_Castling_K then "k" else "")
-                & (if Move_Validation.Black_Castling_Q then "q" else ""));
-      Put_Line ("En Passant: " & Integer'Image (Move_Validation.En_Passant_Sq));
+      Search_Integration.Put_Line_Sync ("   a   b   c   d   e   f   g   h");
+      Search_Integration.Put_Line_Sync ("Turn: " & (if Is_White_To_Move then "White" else "Black"));
+      Search_Integration.Put_Line_Sync
+        ("Castling: "
+         & (if Move_Validation.White_Castling_K then "K" else "")
+         & (if Move_Validation.White_Castling_Q then "Q" else "")
+         & (if Move_Validation.Black_Castling_K then "k" else "")
+         & (if Move_Validation.Black_Castling_Q then "q" else ""));
+      Search_Integration.Put_Line_Sync
+        ("En Passant: " & Trimmed (Integer'Image (Move_Validation.En_Passant_Sq)));
    end Print_Ascii_Board;
 
    procedure Print_Legal_Moves is
       List : Move_Gen.Move_List;
+      Buf  : String (1 .. 2048) := [others => ' '];
+      Len  : Natural := 0;
    begin
       Move_Gen.Generate_Legal_Moves (Is_White_To_Move, List);
-      Put ("Legal moves (" & Integer'Image (List.N) & " ): ");
+      declare
+         Prefix : constant String :=
+           "Legal moves (" & Trimmed (Integer'Image (List.N)) & "): ";
+      begin
+         Buf (1 .. Prefix'Length) := Prefix;
+         Len := Prefix'Length;
+      end;
       for I in 1 .. List.N loop
-         Put (Move_To_String (List.V (I).From, List.V (I).To, List.V (I).Promo) & " ");
+         declare
+            MStr : constant String := Move_To_String (List.V (I).From, List.V (I).To, List.V (I).Promo);
+         begin
+            if Len + MStr'Length + 1 <= Buf'Length then
+               Buf (Len + 1 .. Len + MStr'Length) := MStr;
+               Buf (Len + MStr'Length + 1) := ' ';
+               Len := Len + MStr'Length + 1;
+            end if;
+         end;
       end loop;
-      New_Line;
+      Search_Integration.Put_Line_Sync (Buf (1 .. Len));
    end Print_Legal_Moves;
 
    procedure Print_Help is
    begin
-      Put_Line ("Prechess UCI Commands:");
-      Put_Line ("  uci                     - Initialize engine & list options");
-      Put_Line ("  isready                 - Synchronize with GUI");
-      Put_Line ("  ucinewgame              - Reset game state & transposition table");
-      Put_Line ("  setoption name <n> value <v> - Configure engine options");
-      Put_Line ("  position [startpos|fen <f>] [moves <m1> ...] - Set board state");
-      Put_Line ("  go [wtime <w>] [btime <b>] [winc <wi>] [binc <bi>] [movestogo <m>]");
-      Put_Line ("     [movetime <t>] [depth <d>] [infinite] [perft <d>] - Start search");
-      Put_Line ("  stop                    - Interrupt search and return best move");
-      Put_Line ("  quit                    - Exit engine");
-      Put_Line ("Custom Diagnostic Commands:");
-      Put_Line ("  board                   - Display 8x8 ASCII board representation");
-      Put_Line ("  moves                   - Enumerate all legal moves from position");
-      Put_Line ("  help                    - Display this command reference");
+      Search_Integration.Put_Line_Sync ("Prechess UCI Commands:");
+      Search_Integration.Put_Line_Sync ("  uci                     - Initialize engine & list options");
+      Search_Integration.Put_Line_Sync ("  isready                 - Synchronize with GUI");
+      Search_Integration.Put_Line_Sync ("  ucinewgame              - Reset game state & transposition table");
+      Search_Integration.Put_Line_Sync ("  setoption name <n> value <v> - Configure engine options");
+      Search_Integration.Put_Line_Sync ("  position [startpos|fen <f>] [moves <m1> ...] - Set board state");
+      Search_Integration.Put_Line_Sync ("  go [wtime <w>] [btime <b>] [winc <wi>] [binc <bi>] [movestogo <m>]");
+      Search_Integration.Put_Line_Sync ("     [movetime <t>] [depth <d>] [infinite] [perft <d>] - Start search");
+      Search_Integration.Put_Line_Sync ("  stop                    - Interrupt search and return best move");
+      Search_Integration.Put_Line_Sync ("  quit                    - Exit engine");
+      Search_Integration.Put_Line_Sync ("Custom Diagnostic Commands:");
+      Search_Integration.Put_Line_Sync ("  board                   - Display 8x8 ASCII board representation");
+      Search_Integration.Put_Line_Sync ("  moves                   - Enumerate all legal moves from position");
+      Search_Integration.Put_Line_Sync ("  help                    - Display this command reference");
    end Print_Help;
 
    procedure Shutdown_Active_Search is
@@ -3896,6 +4131,14 @@ procedure Prechess_UCI is
          Search_Control.Wait_Search_Done;
       end if;
    end Shutdown_Active_Search;
+
+   procedure Terminate_Engine is
+   begin
+      Shutdown_Active_Search;
+      if not Search_Worker'Terminated then
+         Search_Worker.Shutdown;
+      end if;
+   end Terminate_Engine;
 
 begin
    TT_Table.Init_TT (TT_Table.Default_Size_MB);
@@ -3907,125 +4150,134 @@ begin
       raise Program_Error;
    end if;
    pprechess2.Contagem_Empate := 0;
+   pragma Assert
+     (Search_Integration.Is_Valid_Position
+        (Search_Integration.Capture_Position (Is_White_To_Move), Deep => True));
 
-   loop
-      begin
-         Get_Line (Line, Last);
-         if Last = Line'Last and then not End_Of_File then
-            if not End_Of_Line then
-               --  Drain overlong input via Skip_Line without touching the next command line.
-               Put_Line ("info string truncated overlong input line (> 65536 chars)");
-               Flush (Standard_Output);
-               Skip_Line;
-               Last := 0;
-            else
-               --  Exact Line'Last length: consume the trailing line terminator cleanly.
-               Skip_Line;
-            end if;
-         end if;
-      exception
-         when End_Error =>
-            Shutdown_Active_Search;
-            Search_Worker.Shutdown;
-            exit;
-      end;
-      if Last = 0 and then End_Of_File then
-         Shutdown_Active_Search;
-         Search_Worker.Shutdown;
-         exit;
-      end if;
-
-      declare
-         Normalized : constant String := Normalize_UCI_Line (Line (1 .. Last));
-         Input      : constant String := Strip_Unknown_Leading_Tokens (Normalized);
-      begin
-         if Input = "" then
-            null;
-         elsif Input = "uci" then
-            Report_Uci_Options;
-         elsif Input = "debug on" then
-            Debug_Mode := True;
-            Put_Line ("info string debug mode enabled");
-            Flush (Standard_Output);
-         elsif Input = "debug off" then
-            Debug_Mode := False;
-         elsif Input = "register"
-           or else (Input'Length > 9
-                    and then Input (Input'First .. Input'First + 8) = "register ")
-         then
-            if Debug_Mode then
-               Put_Line ("info string registration accepted");
-               Flush (Standard_Output);
-            end if;
-         elsif Input = "isready" then
-            Put_Line ("readyok");
-            Flush (Standard_Output);
-         elsif Input = "ucinewgame" then
-            if Search_Control.Is_Searching then
-               Put_Line ("info string command ignored: search active");
-            else
-               TT_Table.Clear_TT;
-               Tactical_Search.Clear_TT;
-               Search_Integration.Reset_Game;
-               if not Search_Integration.Try_Parse_FEN
-                 ("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
-                  Is_White_To_Move)
-               then
-                  raise Program_Error;
+   begin
+      loop
+         begin
+            Get_Line (Line, Last);
+            if Last = Line'Last and then not End_Of_File then
+               if not End_Of_Line then
+                  --  Drain overlong input via Skip_Line without touching the next command line.
+                  Search_Integration.Put_Line_Sync
+                    ("info string truncated overlong input line (> 65536 chars)");
+                  Skip_Line;
+                  Last := 0;
+               else
+                  --  Exact Line'Last length: consume the trailing line terminator cleanly.
+                  Skip_Line;
                end if;
-               Reset_Game_Moves;
-               pprechess2.Contagem_Empate := 0;
             end if;
-         elsif Input = "setoption"
-           or else (Input'Length > 10
-                    and then Input (Input'First .. Input'First + 9) = "setoption ")
-         then
-            if Search_Control.Is_Searching then
-               Put_Line ("info string command ignored: search active");
-            else
-               Handle_Setoption (Input);
-            end if;
-         elsif Input = "position"
-           or else (Input'Length > 9
-                    and then Input (Input'First .. Input'First + 8) = "position ")
-         then
-            if Search_Control.Is_Searching then
-               Put_Line ("info string command ignored: search active");
-            else
-               Handle_Position (Input);
-            end if;
-         elsif Input = "go"
-           or else (Input'Length > 3
-                    and then Input (Input'First .. Input'First + 2) = "go ")
-         then
-            Handle_Go (Input);
-         elsif Input = "ponderhit" then
-            if Search_Control.Is_Searching and then Search_Control.Is_Pondering then
-               Search_Control.Clear_Ponder;
-            end if;
-         elsif Input = "board" then
-            if Search_Control.Is_Searching then
-               Put_Line ("info string command ignored: search active");
-            else
-               Print_Ascii_Board;
-            end if;
-         elsif Input = "moves" then
-            if Search_Control.Is_Searching then
-               Put_Line ("info string command ignored: search active");
-            else
-               Print_Legal_Moves;
-            end if;
-         elsif Input = "help" then
-            Print_Help;
-         elsif Input = "stop" then
-            if Search_Control.Is_Searching then
-               Search_Control.Request_Stop;
-            end if;
-         elsif Input = "quit" then
-            Shutdown_Active_Search;
-            Search_Worker.Shutdown;
+         exception
+            when End_Error
+               | Ada.IO_Exceptions.Use_Error
+               | Ada.IO_Exceptions.Device_Error
+               | Ada.IO_Exceptions.Status_Error =>
+               Terminate_Engine;
+               exit;
+         end;
+         if Last = 0 and then End_Of_File then
+            Terminate_Engine;
             exit;
          end if;
-      end;
-   end loop;
+
+         declare
+            Normalized : constant String := Normalize_UCI_Line (Line (1 .. Last));
+            Input      : constant String := Strip_Unknown_Leading_Tokens (Normalized);
+            Cmd_Kind   : constant UCI_Protocol.Command_Kind :=
+              UCI_Protocol.Classify_Command (Input);
+         begin
+            if Debug_Mode
+              and then Input /= ""
+              and then Cmd_Kind not in UCI_Protocol.Cmd_Debug_On | UCI_Protocol.Cmd_Debug_Off
+            then
+               Search_Integration.Put_Line_Sync ("info string [debug] cmd: " & Input);
+            end if;
+            case Cmd_Kind is
+               when UCI_Protocol.Cmd_Empty | UCI_Protocol.Cmd_Unknown =>
+                  null;
+               when UCI_Protocol.Cmd_UCI =>
+                  Report_Uci_Options;
+               when UCI_Protocol.Cmd_Debug_On =>
+                  Debug_Mode := True;
+                  Search_Integration.Put_Line_Sync ("info string debug mode enabled");
+               when UCI_Protocol.Cmd_Debug_Off =>
+                  Debug_Mode := False;
+               when UCI_Protocol.Cmd_Register =>
+                  if Debug_Mode then
+                     Search_Integration.Put_Line_Sync ("info string registration accepted");
+                  end if;
+               when UCI_Protocol.Cmd_IsReady =>
+                  if not Search_Control.Is_Searching
+                    and then Tactical_Search.Current_Hash_Entries = 0
+                  then
+                     Tactical_Search.Clear_TT;
+                  end if;
+                  Search_Integration.Put_Line_Sync ("readyok");
+               when UCI_Protocol.Cmd_UCINewGame =>
+                  if Search_Control.Is_Searching then
+                     Search_Integration.Put_Line_Sync ("info string command ignored: search active");
+                  else
+                     TT_Table.Clear_TT;
+                     Tactical_Search.Clear_TT;
+                     Search_Integration.Reset_Game;
+                     if not Search_Integration.Try_Parse_FEN
+                       ("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+                        Is_White_To_Move)
+                     then
+                        raise Program_Error;
+                     end if;
+                     Reset_Game_Moves;
+                     pprechess2.Contagem_Empate := 0;
+                  end if;
+               when UCI_Protocol.Cmd_SetOption =>
+                  if Search_Control.Is_Searching then
+                     Search_Integration.Put_Line_Sync ("info string command ignored: search active");
+                  else
+                     Handle_Setoption (Input);
+                  end if;
+               when UCI_Protocol.Cmd_Position =>
+                  if Search_Control.Is_Searching then
+                     Search_Integration.Put_Line_Sync ("info string command ignored: search active");
+                  else
+                     Handle_Position (Input);
+                  end if;
+               when UCI_Protocol.Cmd_Go =>
+                  Handle_Go (Input);
+               when UCI_Protocol.Cmd_PonderHit =>
+                  if Search_Control.Is_Searching and then Search_Control.Is_Pondering then
+                     Search_Control.Clear_Ponder;
+                  end if;
+               when UCI_Protocol.Cmd_Board =>
+                  if Search_Control.Is_Searching then
+                     Search_Integration.Put_Line_Sync ("info string command ignored: search active");
+                  else
+                     Print_Ascii_Board;
+                  end if;
+               when UCI_Protocol.Cmd_Moves =>
+                  if Search_Control.Is_Searching then
+                     Search_Integration.Put_Line_Sync ("info string command ignored: search active");
+                  else
+                     Print_Legal_Moves;
+                  end if;
+               when UCI_Protocol.Cmd_Help =>
+                  Print_Help;
+               when UCI_Protocol.Cmd_Stop =>
+                  if Search_Control.Is_Searching then
+                     Search_Control.Request_Stop;
+                  end if;
+               when UCI_Protocol.Cmd_Quit =>
+                  Terminate_Engine;
+                  exit;
+            end case;
+         end;
+      end loop;
+   exception
+      when E : others =>
+         Terminate_Engine;
+         Search_Integration.Put_Line_Sync
+           ("info string fatal UCI error: " & Ada.Exceptions.Exception_Information (E));
+   end;
 end Prechess_UCI;

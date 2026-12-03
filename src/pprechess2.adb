@@ -1,4 +1,4 @@
-with Ada.Text_IO;
+with UCI_Output;
 with Move_Validation;
 with Pvalidade; use Pvalidade;
 with Time_Management;
@@ -26,7 +26,7 @@ package body pprechess2 is
    --  play from the untouched starting material, which reintroduced the
    --  old b-pawn shuffle at the root. Keep the tapered pawn table for
    --  non-opening phases, but preserve the proven opening pawn ordering.
-   PST_Pawn_Opening : constant PST_Array := (
+   PST_Pawn_Opening : constant PST_Array := [
         0,    0,    0,    0,    0,    0,    0,    0,
         0,    0,    5,    5,    5,    5,    0,    0,
         5,    5,   10,   15,   15,   10,    5,    5,
@@ -34,9 +34,9 @@ package body pprechess2 is
        15,   20,   30,   35,   35,   30,   20,   15,
        25,   30,   35,   40,   40,   35,   30,   25,
        35,   35,   40,   45,   45,   40,   35,   35,
-       45,   45,   45,   45,   45,   45,   45,   45);
+       45,   45,   45,   45,   45,   45,   45,   45];
 
-   PST_Pawn_MG : constant PST_Array := (
+   PST_Pawn_MG : constant PST_Array := [
         0,    0,    0,    0,    0,    0,    0,    0,
       -22,   38,   24,  -15,  -23,  -20,   -1,  -35,
       -12,   33,    3,    3,  -10,   -4,   -4,  -26,
@@ -44,9 +44,9 @@ package body pprechess2 is
       -23,   17,   12,   23,   21,    6,   13,  -14,
       -20,   25,   56,   65,   31,   26,    7,   -6,
       -11,   34,  126,   68,   95,   61,  134,   98,
-        0,    0,    0,    0,    0,    0,    0,    0);
+        0,    0,    0,    0,    0,    0,    0,    0];
 
-   PST_Pawn_EG : constant PST_Array := (
+   PST_Pawn_EG : constant PST_Array := [
         0,    0,    0,    0,    0,    0,    0,    0,
        -7,    2,    0,   13,   10,    8,    8,   13,
        -8,   -1,   -5,    0,    1,   -6,    7,    4,
@@ -54,9 +54,9 @@ package body pprechess2 is
        17,   17,    4,   -2,    5,   13,   24,   32,
        84,   82,   53,   56,   67,   85,  100,   94,
       187,  165,  132,  147,  134,  158,  173,  178,
-        0,    0,    0,    0,    0,    0,    0,    0);
+        0,    0,    0,    0,    0,    0,    0,    0];
 
-   PST_Knight_MG : constant PST_Array := (
+   PST_Knight_MG : constant PST_Array := [
       -23,  -19,  -28,  -17,  -33,  -58,  -21, -105,
       -19,  -14,   18,   -1,   -3,  -12,  -53,  -29,
       -16,   25,   17,   19,   10,   12,   -9,  -23,
@@ -64,9 +64,9 @@ package body pprechess2 is
        22,   18,   69,   37,   53,   19,   17,   -9,
        44,   73,  129,   84,   65,   37,   60,  -47,
       -17,    7,   62,   23,   36,   72,  -41,  -73,
-     -107,  -15,  -97,   61,  -49,  -34,  -89, -167);
+     -107,  -15,  -97,   61,  -49,  -34,  -89, -167];
 
-   PST_Knight_EG : constant PST_Array := (
+   PST_Knight_EG : constant PST_Array := [
       -64,  -50,  -18,  -22,  -15,  -23,  -51,  -29,
       -44,  -23,  -20,   -2,   -5,  -10,  -20,  -42,
       -22,  -20,   -3,   10,   15,   -1,   -3,  -23,
@@ -74,9 +74,9 @@ package body pprechess2 is
       -18,    8,   11,   22,   22,   22,    3,  -17,
       -41,  -19,   -9,   -1,    9,   10,  -20,  -24,
       -52,  -24,  -25,   -9,   -2,  -25,   -8,  -25,
-      -99,  -63,  -27,  -31,  -28,  -13,  -38,  -58);
+      -99,  -63,  -27,  -31,  -28,  -13,  -38,  -58];
 
-   PST_Bishop_MG : constant PST_Array := (
+   PST_Bishop_MG : constant PST_Array := [
       -21,  -39,  -12,  -13,  -21,  -14,   -3,  -33,
         1,   33,   21,    7,    0,   16,   15,    4,
        10,   18,   27,   14,   15,   15,   15,    0,
@@ -84,9 +84,9 @@ package body pprechess2 is
        -2,    7,   37,   37,   50,   19,    5,   -4,
        -2,   37,   50,   35,   40,   43,   37,  -16,
       -47,   18,   59,   30,  -13,  -18,   16,  -26,
-       -8,    7,  -42,  -25,  -37,  -82,    4,  -29);
+       -8,    7,  -42,  -25,  -37,  -82,    4,  -29];
 
-   PST_Bishop_EG : constant PST_Array := (
+   PST_Bishop_EG : constant PST_Array := [
       -17,   -5,  -16,   -9,   -5,  -23,   -9,  -23,
       -27,  -15,   -9,    4,   -1,   -7,  -18,  -14,
       -15,   -7,    3,   13,   10,    8,   -3,  -12,
@@ -94,9 +94,9 @@ package body pprechess2 is
         2,    3,   10,   14,    9,   12,    9,   -3,
         4,    0,    6,   -2,   -1,    0,   -8,    2,
       -14,   -4,  -13,   -3,  -12,    7,   -4,   -8,
-      -24,  -17,   -9,   -7,   -8,  -11,  -21,  -14);
+      -24,  -17,   -9,   -7,   -8,  -11,  -21,  -14];
 
-   PST_Rook_MG : constant PST_Array := (
+   PST_Rook_MG : constant PST_Array := [
       -26,  -37,    7,   16,   17,    1,  -13,  -19,
       -71,   -6,   11,   -1,   -9,  -20,  -16,  -44,
       -33,   -5,    0,    3,  -17,  -16,  -25,  -45,
@@ -104,9 +104,9 @@ package body pprechess2 is
       -20,   -8,   35,   24,   26,    7,  -11,  -24,
        16,   61,   45,   17,   36,   26,   19,   -5,
        44,   26,   67,   80,   62,   58,   32,   27,
-       43,   31,    9,   63,   51,   32,   42,   32);
+       43,   31,    9,   63,   51,   32,   42,   32];
 
-   PST_Rook_EG : constant PST_Array := (
+   PST_Rook_EG : constant PST_Array := [
       -20,    4,  -13,   -5,   -1,    3,    2,   -9,
        -3,  -11,   -9,   -9,    2,    0,   -6,   -6,
       -16,   -8,  -12,   -7,   -1,   -5,    0,   -4,
@@ -114,9 +114,9 @@ package body pprechess2 is
         2,   -1,    1,    2,    1,   13,    3,    4,
        -3,   -5,   -3,    4,    5,    7,    7,    7,
         3,    8,    3,   -3,   11,   13,   13,   11,
-        5,    8,   12,   12,   15,   18,   10,   13);
+        5,    8,   12,   12,   15,   18,   10,   13];
 
-   PST_Queen_MG : constant PST_Array := (
+   PST_Queen_MG : constant PST_Array := [
       -50,  -31,  -25,  -15,   10,   -9,  -18,   -1,
         1,   -3,   15,    8,    2,   11,   -8,  -35,
         5,   14,    2,   -5,   -2,  -11,    2,  -14,
@@ -124,9 +124,9 @@ package body pprechess2 is
         1,   -2,   17,   -1,  -16,  -16,  -27,  -27,
        57,   47,   56,   29,    8,    7,  -17,  -13,
        54,   28,   57,  -16,    1,   -5,  -39,  -24,
-       45,   43,   44,   59,   12,   29,    0,  -28);
+       45,   43,   44,   59,   12,   29,    0,  -28];
 
-   PST_Queen_EG : constant PST_Array := (
+   PST_Queen_EG : constant PST_Array := [
       -41,  -20,  -32,   -5,  -43,  -22,  -28,  -33,
       -32,  -36,  -23,  -16,  -16,  -30,  -23,  -22,
         5,   10,   17,    9,    6,   15,  -27,  -16,
@@ -134,9 +134,9 @@ package body pprechess2 is
        36,   57,   40,   57,   45,   24,   22,    3,
         9,   19,   35,   47,   49,    9,    6,  -20,
         0,   30,   25,   58,   41,   32,   20,  -17,
-       20,   10,   19,   27,   27,   22,   22,   -9);
+       20,   10,   19,   27,   27,   22,   22,   -9];
 
-   PST_King_MG : constant PST_Array := (
+   PST_King_MG : constant PST_Array := [
        14,   24,  -28,    8,  -54,   12,   36,  -15,
         8,    9,  -16,  -43,  -64,   -8,    7,    1,
       -27,  -15,  -30,  -44,  -46,  -22,  -14,  -14,
@@ -144,9 +144,9 @@ package body pprechess2 is
       -36,  -14,  -25,  -30,  -27,  -12,  -20,  -17,
       -22,   22,    6,  -20,  -16,    2,   24,   -9,
       -29,  -38,   -4,   -8,   -7,  -20,   -1,   29,
-       13,    2,  -34,  -56,  -15,   16,   23,  -65);
+       13,    2,  -34,  -56,  -15,   16,   23,  -65];
 
-   PST_King_EG : constant PST_Array := (
+   PST_King_EG : constant PST_Array := [
       -43,  -24,  -14,  -28,  -11,  -21,  -34,  -53,
       -17,   -5,    4,   14,   13,    4,  -11,  -27,
        -9,    7,   16,   23,   21,   11,   -3,  -19,
@@ -154,7 +154,7 @@ package body pprechess2 is
         3,   26,   33,   26,   27,   24,   22,   -8,
        13,   44,   45,   20,   15,   23,   17,   10,
        11,   23,   38,   17,   17,   14,   17,  -12,
-      -17,    4,   15,  -11,  -18,  -18,  -35,  -74);
+      -17,    4,   15,  -11,  -18,  -18,  -35,  -74];
 
    function To_Piece_Code (Piece : Integer) return Piece_Code is
       (case Piece is
@@ -164,8 +164,8 @@ package body pprechess2 is
           when 7    => Rook,
           when 20   => Queen,
           when 999  => King,
-          when others => Pawn);
-   pragma Inline (To_Piece_Code);
+          when others => Pawn)
+     with Inline;
 
    Total_Phase : constant := 24;
 
@@ -175,8 +175,8 @@ package body pprechess2 is
           when 3  => 1,
           when 7  => 2,
           when 20 => 4,
-          when others => 0);
-   pragma Inline (Phase_Weight);
+          when others => 0)
+     with Inline;
 
    function Raw_Phase return Integer is
       Phase : Integer := 0;
@@ -201,17 +201,22 @@ package body pprechess2 is
       return Integer (Compute_Game_Phase);
    end Positional_Game_Phase;
 
+   function Interpolate (MG, EG : Integer; Phase : Phase_256) return Integer
+     with Inline;
+
    function Interpolate (MG, EG : Integer; Phase : Phase_256) return Integer is
       Phase_Int : constant Integer := Integer (Phase);
    begin
       return (MG * (256 - Phase_Int) + EG * Phase_Int) / 256;
    end Interpolate;
-   pragma Inline (Interpolate);
 
    function Positional_Interpolate (MG, EG, Phase : Integer) return Integer is
    begin
       return Interpolate (MG, EG, Phase_256 (Phase));
    end Positional_Interpolate;
+
+   function Score_With_Phase (Piece : Piece_Code; Sq : Square_Index; Phase : Phase_256) return Integer
+     with Inline;
 
    function Score_With_Phase (Piece : Piece_Code; Sq : Square_Index; Phase : Phase_256) return Integer is
    begin
@@ -224,7 +229,6 @@ package body pprechess2 is
          when King   => return Interpolate (PST_King_MG (Sq),   PST_King_EG (Sq),   Phase);
       end case;
    end Score_With_Phase;
-   pragma Inline (Score_With_Phase);
 
    function Positional_Test_Score (Piece, Sq, Phase : Integer) return Integer is
       Code : constant Piece_Code := To_Piece_Code (Piece);
@@ -249,7 +253,6 @@ package body pprechess2 is
       end if;
       return Score_With_Phase (Piece, Sq, Phase);
    end Positional_Score;
-   pragma Inline (Positional_Score);
 
    --  Returns centipawn material value for a piece type.
    --  P=100, N=320, B=330, R=500, Q=900. King returns 0.
@@ -261,7 +264,6 @@ package body pprechess2 is
           when Rook   => 500,
           when Queen  => 900,
           when King   => 0);
-   pragma Inline (Material_Value);
 
    --  Whole-board tapered PST sum. Iterates Tabuleiro once and adds each
    --  occupied square's Positional_Score. Tabuleiro is the search's own
@@ -274,23 +276,36 @@ package body pprechess2 is
    --  is to move. The returned frame is byte-for-byte the same one
    --  Material uses, so the caller can simply add it to the material sum.
    function Positional_Sum (White_Relative : Boolean) return Integer is
-      Sum  : Integer := 0;
-      Code : Integer;
-      PC   : Piece_Code;
+      Phase : constant Phase_256 := Compute_Game_Phase;
+      Sum   : Integer := 0;
+      Code  : Integer;
+      PC    : Piece_Code;
+      Term  : Integer;
+      Sq_T  : Square_Index;
    begin
       for Sq in Square_Index loop
          Code := Tabuleiro (Sq);
          if Code /= 0 then
             if Code > 0 then
                PC   := To_Piece_Code (Code);
-               Sum  := Sum + Positional_Score (PC, Sq);
+               Sq_T := Sq;
+               if PC = Pawn and then Phase = 0 then
+                  Term := PST_Pawn_Opening (Sq_T);
+               else
+                  Term := Score_With_Phase (PC, Sq_T, Phase);
+               end if;
+               Sum := Sum + Term;
             else
                PC   := To_Piece_Code (-Code);
                --  Black pieces are scored through the rank-mirrored square so
                --  that a mirrored position yields the exact negated score.
-               Sum  := Sum - Positional_Score
-                 (PC,
-                  Square_Index (Move_Validation.Mirror_Square (Sq)));
+               Sq_T := Square_Index (Move_Validation.Mirror_Square (Sq));
+               if PC = Pawn and then Phase = 0 then
+                  Term := PST_Pawn_Opening (Sq_T);
+               else
+                  Term := Score_With_Phase (PC, Sq_T, Phase);
+               end if;
+               Sum := Sum - Term;
             end if;
          end if;
       end loop;
@@ -335,8 +350,8 @@ package body pprechess2 is
        when 7   => Casc_Rook,
        when 20  => Casc_Queen,
        when 999 => Casc_King,
-       when others => 0);
- pragma Inline (Casc_Value);
+       when others => 0)
+   with Inline;
 
  --  Move_Viable: after applying a trial move for side White, that side's
  --  king must not be capturable. Zero-heap, O(64) worst case.
@@ -519,7 +534,7 @@ Procedure prechess2 is
 
 
  procedure Analize3(i,J,K,L,M,N,Soma3l,Soma2l:integer) is
-
+   pragma Unreferenced (K, M);
 
   Ganho : constant Integer := Soma3l - Soma2l;
  begin
@@ -558,6 +573,7 @@ Procedure prechess2 is
  end Analize3;
 
  procedure Analize2(i,J,K,L,Soma2l,Soma1l:integer) is
+   pragma Unreferenced (K);
 
   procedure Check_Promotion_Threat is
   begin
@@ -602,8 +618,8 @@ Procedure prechess2 is
  --E' um porcedimento e nao uma funcao pois ele recebe
  --como dado de entrada somente a posicao do tabuleiro.
    Temp1, Temp2: Integer;
-   Morre: array(1..64,1..64) of Boolean := (others => (others => False));
-   Exequemate_T: array(1..64,1..64) of Boolean := (others => (others => False));
+   Morre: array(1..64,1..64) of Boolean := [others => [others => False]];
+   Exequemate_T: array(1..64,1..64) of Boolean := [others => [others => False]];
  procedure S_Lance(Ii,Jj:Integer)  is --Procedimento dentro do Mate.
   begin
  --  Deliberately NO time-abort here (one used to be): S_Lance feeds the
@@ -677,8 +693,8 @@ procedure Mate_ele2(I,J:Integer) is
  --Esse procedimento serve para acabar com ele enquanto o
  --outro serve para saber se ele ta em mate ou n�o.
    Temp1, Temp2: Integer;
-   Morre: array(1..64,1..64) of Boolean := (others => (others => False));
-   Exequemate_T: array(1..64,1..64) of Boolean := (others => (others => False));
+   Morre: array(1..64,1..64) of Boolean := [others => [others => False]];
+   Exequemate_T: array(1..64,1..64) of Boolean := [others => [others => False]];
  procedure S_Lance(Ii,Jj:Integer)  is --Procedimento dentro do Mate.
   begin
  --  Deliberately NO time-abort here (one used to be): S_Lance feeds the
@@ -3262,7 +3278,7 @@ begin
              Root_Move_Count := Root_Move_Count + 1;
              Root_Moves(Root_Move_Count) := (A => A, B => B);
           else
-             Ada.Text_IO.Put_Line ("info string warning: Root_Moves capacity reached");
+             UCI_Output.Put_Line_Sync ("info string warning: Root_Moves capacity reached");
           end if;
        end if;
     end loop;

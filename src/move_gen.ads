@@ -39,9 +39,9 @@ package Move_Gen is
    Max_Moves : constant := 256;
 
    type Move_Rec is record
-      From  : Integer;
-      To    : Integer;
-      Promo : Integer;   -- 0 = none, else 20(Q), 7(R), 4(N), 3(B)
+      From  : Integer := 0;
+      To    : Integer := 0;
+      Promo : Integer := 0;   -- 0 = none, else 20(Q), 7(R), 4(N), 3(B)
    end record;
 
    --  Shared UCI coordinate formatter used by every search reporter.
@@ -64,7 +64,10 @@ package Move_Gen is
    --  Copy-make primitive (board, castling rights, en-passant square).
    --  Callers save/restore Pvalidade.Tabuleiro and Move_Validation state
    --  themselves. Used by Tactical_Search.
-   procedure Make_Move (F, T, Promo : Integer; White : Boolean);
+   procedure Make_Move (F, T, Promo : Integer; White : Boolean)
+     with Pre => F in 1 .. 64 and then T in 1 .. 64
+                 and then (Promo = 0 or else Promo = 3 or else Promo = 4
+                           or else Promo = 7 or else Promo = 20);
 
    ----------------------------------------------------------------------------
    --  PERFT RECURSIVE ENUMERATION

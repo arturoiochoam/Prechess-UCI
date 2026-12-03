@@ -51,7 +51,11 @@ def main():
     send(p, "uci")
     lines, ok = read_until(p, lambda s: s == "uciok")
     assert ok, f"Did not receive uciok: {lines}"
-    assert any(s == "id name Prechess UCI 0.9.9.17.34" for s in lines), lines
+    assert any(s == "id name Prechess UCI 0.9.9.17.34-FIX" for s in lines), lines
+    assert any(
+        s == "id author Strapasson Jose Lauro, Legacy 0.7.8 & Arthur Matheus, subsequent unofficial fixes"
+        for s in lines
+    ), lines
     assert not any(s.startswith("id version") for s in lines), f"Non-standard id version present: {lines}"
     assert any(s == "option name Clear Hash type button" for s in lines), lines
     assert any(s == "option name Move Overhead type spin default 30 min 10 max 500" for s in lines), lines
@@ -162,6 +166,43 @@ def main():
     dt_ms = (time.monotonic() - t0) * 1000.0
     assert rc == 0 and dt_ms < 1000.0, f"quit blocked during movetime: {dt_ms:.1f}ms rc={rc}"
     print(f"PASS: prompt quit during timed search ({dt_ms:.1f} ms)")
+    # 10. F1: Stage-7 runs at short blitz clock (wtime 2000 btime 2000 winc 50 binc 50)
+    p3 = spawn(exe)
+    send(p3, "uci")
+    read_until(p3, lambda s: s == "uciok")
+    send(p3, "position fen r1bq1rk1/pp1np1bp/2p1P1p1/6B1/2P3n1/2N2N2/PP4PP/R2QKB1R b KQ - 0 13")
+    send(p3, "isready")
+    read_until(p3, lambda s: s == "readyok")
+    send(p3, "go wtime 2000 btime 2000 winc 50 binc 50")
+    lines, ok = read_until(p3, lambda s: s.startswith("bestmove "), timeout=3.0)
+    assert ok and any(s.startswith("info depth 1 ") for s in lines), (
+        f"Stage 7 did not run at 2s+50ms: {lines}"
+    )
+    print(f"PASS: Stage-7 ran at 2s+50ms ({lines[-1]})")
+
+    # 11. F2: Bounded trap veto overrides proven >=200 cp refutation (S2_p131 + mirror)
+    send(p3, "ucinewgame")
+    send(p3, "position fen 8/7b/3BNbk1/1P1P2Pp/q5r1/1Q6/5K2/1R6 b - - 10 66")
+    send(p3, "isready")
+    read_until(p3, lambda s: s == "readyok")
+    send(p3, "go movetime 1500")
+    lines, ok = read_until(p3, lambda s: s.startswith("bestmove "), timeout=4.0)
+    bm = lines[-1].split()[1] if ok else ""
+    assert ok and bm == "a4e4", f"F2 S2_p131 failed: expected a4e4, got {bm} ({lines})"
+
+    send(p3, "ucinewgame")
+    send(p3, "position fen 1r6/5k2/1q6/Q5R1/1p1p2pP/3bnBK1/7B/8 w - - 10 66")
+    send(p3, "isready")
+    read_until(p3, lambda s: s == "readyok")
+    send(p3, "go movetime 1500")
+    lines, ok = read_until(p3, lambda s: s.startswith("bestmove "), timeout=4.0)
+    bm_m = lines[-1].split()[1] if ok else ""
+    assert ok and bm_m == "a5e5", f"F2 S2_p131 mirror failed: expected a5e5, got {bm_m} ({lines})"
+    print(f"PASS: F2 bounded trap veto overrides blunder ({bm}, mirror {bm_m})")
+    send(p3, "quit")
+    rc3 = p3.wait(timeout=3.0)
+    assert rc3 == 0, f"Non-zero exit on p3 quit: {rc3}"
+
     print("TEST_UCI_PROTOCOL_V0991734: ALL PASS")
 
 

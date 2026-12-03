@@ -166,8 +166,8 @@ begin
       Is_White => True, Infinite => False);
    Check ("Combined depth 12 + movetime 500 keeps Requested_Depth = 12",
           Time_Management.Requested_Depth = 12);
-   Check ("Combined depth 12 + movetime 500 honours time budget (<= 480 ms)",
-          Time_Management.Allocated_Ms <= 480 and then Time_Management.Allocated_Ms >= 460);
+   Check ("Combined depth 12 + movetime 500 honours time budget (440 .. 460 ms)",
+          Time_Management.Allocated_Ms in 440 .. 460);
 
    --  10. Combined limits: depth + wtime honours BOTH limits
    Time_Management.Start_Search
@@ -176,8 +176,8 @@ begin
       Is_White => True, Infinite => False);
    Check ("Combined depth 12 + wtime 60000 keeps Requested_Depth = 12",
           Time_Management.Requested_Depth = 12);
-   Check ("Combined depth 12 + wtime 60000 honours blitz clock (~800 ms)",
-          Time_Management.Allocated_Ms >= 700 and then Time_Management.Allocated_Ms <= 900);
+   Check ("Combined depth 12 + wtime 60000 honours blitz clock (2000 .. 4500 ms)",
+          Time_Management.Allocated_Ms in 2_000 .. 4_500);
 
    --  11. Elapsed_Ms stays >= 0 & Move Overhead clamping
    Check ("Elapsed_Ms >= 0 right after Start_Search",

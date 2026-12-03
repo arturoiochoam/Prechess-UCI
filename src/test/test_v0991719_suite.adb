@@ -10,7 +10,7 @@
 with Ada.Text_IO; use Ada.Text_IO;
 with TT_Table;
 with TT_Types;   use TT_Types;
-with BCH_Hash;
+with Hash;
 with Move_Validation;
 with Search_Integration;
 
@@ -71,7 +71,7 @@ begin
 
    declare
       Hash_All_Rights : constant Hash_Key :=
-        BCH_Hash.Compute_Hash
+        Hash.Compute_Hash
           (White_To_Move   => True,
            Ep_Square       => Move_Validation.En_Passant_Sq,
            Castling_Rights => Move_Validation.Castling_Rights_Bits);
@@ -80,7 +80,7 @@ begin
       -- Strip all castling rights
       Move_Validation.Set_Castling_Rights (False, False, False, False);
       Hash_No_Rights :=
-        BCH_Hash.Compute_Hash
+        Hash.Compute_Hash
           (White_To_Move   => True,
            Ep_Square       => Move_Validation.En_Passant_Sq,
            Castling_Rights => Move_Validation.Castling_Rights_Bits);
@@ -89,7 +89,7 @@ begin
       -- Restore castling rights
       Move_Validation.Set_Castling_Rights (True, True, True, True);
       Check ("Zobrist hash restores deterministically",
-             BCH_Hash.Compute_Hash
+             Hash.Compute_Hash
                (White_To_Move   => True,
                 Ep_Square       => Move_Validation.En_Passant_Sq,
                 Castling_Rights => Move_Validation.Castling_Rights_Bits) = Hash_All_Rights);

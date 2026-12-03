@@ -1,7 +1,7 @@
 -------------------------------------------------------------------------------
 --  PRECHESS UCI - 64-BIT ZOBRIST HASHING IMPLEMENTATION
 --
---  Module:        BCH_Hash (Body)
+--  Module:        Hash (Body)
 --  Language:      Ada 2022 (ISO/IEC 8652:2023)
 --  Standard:      GNAT Community / FSF GCC (-gnat2022)
 --  Author:        Arthur Matheus (UCI Layer & Hashing Engine)
@@ -10,7 +10,7 @@
 
 with Pvalidade;
 
-package body BCH_Hash is
+package body Hash is
 
    ----------------------------------------------------------------------------
    --  ZOBRIST PSEUDO-RANDOM BASIS TABLES
@@ -172,4 +172,4 @@ package body BCH_Hash is
 begin
    --  Ensure tables are populated at package elaboration time.
    Init_Zobrist;
-end BCH_Hash;
+end Hash;
